@@ -424,6 +424,12 @@ def live_send_multi(accounts: list[dict], current: str | None, sent: int,
                 head += " · limited"
             lines.append(head)
             lines.append(f"   {bar(done, tot, width=10)}  {done:,}/{tot:,}")
+            # An account that reached nobody must say why, right here. Reading
+            # "0/0" and having to hunt for a separate error card is how a failed
+            # account got mistaken for an empty one.
+            reason = a.get("reason")
+            if reason and state in ("failed", "no_targets", "limited", "stopped"):
+                lines.append(f"   \u21b3 {str(reason)[:70]}")
         hidden = len(finished) - len(finished[-_MULTI_DETAIL_ROWS:])
         tail = []
         if hidden > 0:
@@ -448,6 +454,12 @@ def multi_ready(accounts: list[dict], total: int, kind: str | None = None) -> st
         phone = str(a.get("phone", "")).ljust(width)
         n = int(a.get("total", 0) or 0)
         lines.append(f"{i}. {phone} · {n:,} contacts" + ("" if n else "  ⚠️ none"))
+        # "none" has two very different causes: this account is broken, or it
+        # really has no contacts. Only the reason tells them apart, and it is
+        # needed BEFORE the run starts, not after it delivers nothing.
+        reason = a.get("reason")
+        if not n and reason:
+            lines.append(f"   \u21b3 {str(reason)[:70]}")
     lines += [
         DIVIDER,
         *_rows([
@@ -464,8 +476,14 @@ def multi_ready(accounts: list[dict], total: int, kind: str | None = None) -> st
 
 
 def multi_account_done(phone: str, order: int, of: int, state: str, sent: int,
-                       failed: int, total: int, next_phone: str | None = None) -> str:
-    """Per-account result inside a sequential multi run, plus what comes next."""
+                       failed: int, total: int, next_phone: str | None = None,
+                       reason: str | None = None) -> str:
+    """Per-account result inside a sequential multi run, plus what comes next.
+
+    `reason` is required reading when this account delivered nothing: without it
+    a broken account and an account with an empty address book both printed
+    "0 of 0" and looked the same.
+    """
     mark = _STATE_MARK.get(state, "•")
     word = _STATE_WORD.get(state, state)
     lines = [
@@ -476,6 +494,7 @@ def multi_account_done(phone: str, order: int, of: int, state: str, sent: int,
         *_rows([
             ("Sent  ", f"✅ {sent} of {total}"),
             ("Failed", f"✗ {failed}" if failed else None),
+            ("Reason", reason),
         ]),
         DIVIDER,
         (f"➡️ Moving on to account {order + 1}/{of}: {next_phone}"

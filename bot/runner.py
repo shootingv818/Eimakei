@@ -379,9 +379,14 @@ class AggregateProgress:
         self.engine = engine
         self.start = time.time()
         self.order = [acc for acc, _ in accounts]
+        # "reason" carries WHY an account ended in a non-green state. It exists
+        # because an account whose contact read failed used to be reported with
+        # a bare "0 contacts": the exception was swallowed and the count was
+        # simply read back as zero, so a broken account and an account that
+        # genuinely knows nobody looked identical.
         self.rows: dict[str, dict] = {
             acc: {"phone": phone, "sent": 0, "failed": 0, "total": 0,
-                  "state": "pending"}
+                  "state": "pending", "reason": None}
             for acc, phone in accounts
         }
         self.current: str | None = None
@@ -653,6 +658,7 @@ class JobManager:
 
         async def prepare(acc: str, phone: str) -> None:
             known = contacts_store.count(acc)
+            prep_error: str | None = None
             if not known:
                 async with prep_gate:
                     if multi.stop:
@@ -664,12 +670,39 @@ class JobManager:
                         await save_job.task
                     except asyncio.CancelledError:
                         multi.ask_stop()
-                    except Exception:  # noqa: BLE001 - a failure here means 0
-                        pass
+                        prep_error = "stopped while reading contacts"
+                    except Exception as exc:  # noqa: BLE001
+                        # This used to be `pass`, with the comment "a failure
+                        # here means 0". It did mean 0 -- and that is the bug:
+                        # `known` was then read back as zero and the account was
+                        # queued as if it simply had no contacts. A browser that
+                        # never opened, an expired session and an empty address
+                        # book all produced the same silent "0", with the real
+                        # exception discarded.
+                        prep_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                        print(f"[multi] contacts read failed for {acc}: "
+                              f"{prep_error}", flush=True)
+                        await report(cards.error_card(
+                            "multi_prepare", acc, code=type(exc).__name__,
+                            detail=str(exc), phase="read_contacts",
+                            trace_id=multi.job_id))
                     finally:
                         self._untrack_child(multi.job_id, save_job)
                     known = contacts_store.count(acc)
-            await agg.update(acc, total=known, state="pending", force=True)
+            if known:
+                # The read may have failed on a retry yet still left a usable
+                # cached list; if there are contacts, the account can send.
+                await agg.update(acc, total=known, state="pending", force=True)
+            elif prep_error:
+                # Zero contacts AND a real error -> failed, with the reason, not
+                # a cheerful queue entry that will silently deliver nothing.
+                await agg.update(acc, total=0, state="failed",
+                                 reason=prep_error, force=True)
+            else:
+                # Genuinely nobody to send to. Distinct from the case above.
+                await agg.update(acc, total=0, state="no_targets",
+                                 reason="no contacts saved for this account",
+                                 force=True)
 
         # Counting is one cheap getContacts per account, so it runs at the same
         # width as the send. Accounts that already have a cached count cost
@@ -692,6 +725,20 @@ class JobManager:
 
         async def one_account(order: int, acc: str, phone: str) -> None:
             nonlocal done_count
+            # PHASE 1 may already have settled this account: its contact read
+            # failed, or it genuinely has nobody. Opening a browser for it would
+            # cost minutes to deliver zero messages, and - worse - the
+            # `state="running"` below would overwrite the recorded reason, which
+            # is how the failure used to disappear.
+            prep_row = agg.rows.get(acc, {})
+            if prep_row.get("state") in ("failed", "no_targets"):
+                done_count += 1
+                await report(cards.multi_account_done(
+                    phone, done_count, len(accounts),
+                    str(prep_row.get("state")), 0, 0,
+                    int(prep_row.get("total", 0) or 0), next_phone=None,
+                    reason=prep_row.get("reason")))
+                return
             async with gate:
                 if multi.stop:
                     return
