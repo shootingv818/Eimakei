@@ -11,7 +11,7 @@ This is a standalone DIAGNOSTIC. It imports existing modules read-only and does
 NOT modify any project code. It delivers only to your own Saved Messages.
 
 Run on the SERVER:
-    cd ~/Mkwlsoso && .venv/bin/python deploy/apk_reject_probe.py --account 989132531349
+    cd ~/Eimakei && .venv/bin/python deploy/apk_reject_probe.py --account 989132531349
 """
 from __future__ import annotations
 

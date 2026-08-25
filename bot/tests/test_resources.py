@@ -425,6 +425,36 @@ def test_pending_hidden_from_list_accounts() -> None:
 
 # ---- one login timeout (Phase 0) --------------------------------------
 
+def test_bridge_only_when_gated() -> None:
+    print("MKWL_ENABLE_DIRECT off means BRIDGE, not hybrid")
+    from bot.runner import effective_engine
+    import config as config_module
+
+    saved = config_module.config.ENABLE_DIRECT
+    try:
+        # Flag OFF: bridge is the only engine. The old code downgraded "direct"
+        # to "hybrid" and let "hybrid" through untouched, so there was no way to
+        # say "browser only" even though that is the only stable path.
+        config_module.config.ENABLE_DIRECT = False
+        for stored in ("bridge", "hybrid", "direct", "nonsense", ""):
+            got = effective_engine({"engine": stored})
+            check(f"{stored or '<empty>'} -> bridge", got == "bridge", got)
+        check("no settings at all -> bridge",
+              effective_engine({}) == "bridge")
+        check("None settings -> bridge", effective_engine(None) == "bridge")
+
+        # Flag ON: the owner's choice is honoured again.
+        config_module.config.ENABLE_DIRECT = True
+        for stored, want in (("bridge", "bridge"), ("hybrid", "hybrid"),
+                             ("direct", "direct")):
+            got = effective_engine({"engine": stored})
+            check(f"flag on: {stored} -> {want}", got == want, got)
+        check("flag on: garbage still -> bridge",
+              effective_engine({"engine": "nope"}) == "bridge")
+    finally:
+        config_module.config.ENABLE_DIRECT = saved
+
+
 def test_single_login_timeout() -> None:
     print("the login window is ONE number")
     check("LOGIN_TTL_SECONDS exists", isinstance(
@@ -575,6 +605,7 @@ def main() -> int:
                test_resource_card_verdicts, test_resource_card_cgroup,
                test_home_card_server_row, test_pending_profile_lifecycle,
                test_pending_hidden_from_list_accounts,
+               test_bridge_only_when_gated,
                test_single_login_timeout, test_dotenv_warnings,
                test_env_example_is_clean, test_failure_reasons,
                test_phase2_skips_settled_accounts):

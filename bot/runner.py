@@ -161,15 +161,24 @@ def effective_engine(settings: dict) -> str:
     """The engine a job may actually use.
 
     Single place every job asks, so an unknown or stale value can never route
-    work somewhere unexpected. "direct" (pure browser-free, no safety net) still
-    needs MKWL_ENABLE_DIRECT=1 because it has no fallback if its session context
-    goes stale; "hybrid" is always allowed since it falls back to the bridge.
+    work somewhere unexpected.
+
+    MKWL_ENABLE_DIRECT gates BOTH browser-free engines, not just "direct". It
+    used to gate only "direct" and downgrade it to "hybrid", with the comment
+    that hybrid "is always allowed since it falls back to the bridge". That made
+    the flag unable to express the thing it is actually used for: with the flag
+    OFF and a stored engine of "hybrid" -- or ENGINE=hybrid in the environment --
+    every job still ran browser-free. There was no setting that meant
+    "bridge only", even though bridge is the only path that is stable.
+
+    Now the flag off means exactly one thing: the browser. The stored choice is
+    left untouched (see store.engine), so turning the flag on restores it.
     """
     engine = str((settings or {}).get("engine", config.ENGINE))
     if engine not in ENGINES:
         return "bridge"
-    if engine == "direct" and not config.ENABLE_DIRECT:
-        return "hybrid"
+    if engine != "bridge" and not config.ENABLE_DIRECT:
+        return "bridge"
     return engine
 
 

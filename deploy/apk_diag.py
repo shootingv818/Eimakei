@@ -11,7 +11,7 @@ dir plus a log file. It does NOT touch settings, contacts or state.
 
 Run on the SERVER (needs the logged-in capture + cookies + network to Eitaa):
 
-    cd ~/Mkwlsoso && .venv/bin/python deploy/apk_diag.py --account 989132531349
+    cd ~/Eimakei && .venv/bin/python deploy/apk_diag.py --account 989132531349
 
 Options:
     --account   the logged-in account (required)

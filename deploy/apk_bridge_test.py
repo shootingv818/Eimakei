@@ -18,7 +18,7 @@ Matrix (identical bytes each time):
 Standalone DIAGNOSTIC. Embeds its OWN page script; imports project modules
 read-only; changes NO project code; delivers only to Saved Messages.
 
-    cd ~/Mkwlsoso && DISPLAY=:99 .venv/bin/python deploy/apk_bridge_test.py --account 989132531349
+    cd ~/Eimakei && DISPLAY=:99 .venv/bin/python deploy/apk_bridge_test.py --account 989132531349
 """
 from __future__ import annotations
 
