@@ -1568,7 +1568,11 @@ class JobManager:
                            "Never share your code anywhere else."))
 
                 try:
-                    code = await asyncio.wait_for(state.code_future, timeout=300)
+                    # One number for every login path: config.LOGIN_TTL_SECONDS
+                    # (MKWL_LOGIN_TTL). This wait sits INSIDE the session_pool
+                    # lease, so timing out here also frees the Chromium slot.
+                    code = await asyncio.wait_for(
+                        state.code_future, timeout=config.LOGIN_TTL_SECONDS)
                 except asyncio.TimeoutError:
                     await report(cards.card(
                         "⌛ LOGIN TIMEOUT",

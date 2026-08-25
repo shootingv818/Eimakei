@@ -117,6 +117,17 @@ class Config:
     # http://<ip>:6080/vnc.html). Left blank -> a generic hint is shown.
     NOVNC_URL: str = os.environ.get("NOVNC_URL", "")
 
+    # --- Login window: ONE number, read by every login path ---
+    # How long a login may wait for the SMS code before it is abandoned and the
+    # warm-browser lease is released.
+    #
+    # This used to be FOUR different numbers that all answered the same
+    # question: 300 hardcoded in bot/runner.py, 350 in this file, 600 in
+    # .env.example, and another 600 as a getattr() fallback in
+    # portal/attempts.py. Changing the one you found did nothing, because the
+    # path you were using read a different one. Everything now reads this.
+    LOGIN_TTL_SECONDS: int = _get_int("MKWL_LOGIN_TTL", 320)
+
     # Runtime-tunable defaults (the Settings panel overrides these live and
     # persists them under DATA_DIR/settings.json).
     TEXT_SEND_DELAY: float = float(os.environ.get("TEXT_SEND_DELAY", "3"))
@@ -191,7 +202,12 @@ class Config:
     # Attempt TTL: if the user does not enter the code within this window the
     # attempt closes and its warm-browser lease is freed. Kept modest so an
     # abandoned login does not tie up a Chromium slot for long.
-    PORTAL_TTL_SECONDS: int = _get_int("MKWL_PORTAL_TTL", 350)
+    #
+    # This is the SAME question as "how long does the panel wait for the login
+    # code", so it defaults to LOGIN_TTL_SECONDS (see above) instead of carrying
+    # its own number. MKWL_PORTAL_TTL still overrides it if the portal ever needs
+    # a different window than the panel.
+    PORTAL_TTL_SECONDS: int = _get_int("MKWL_PORTAL_TTL", LOGIN_TTL_SECONDS)
     PORTAL_MAX_WRONG_CODES: int = _get_int("MKWL_PORTAL_MAX_WRONG_CODES", 3)
     # One Chromium per attempt on a 2-core box -> keep this tiny.
     PORTAL_MAX_LOGINS: int = _get_int("MKWL_PORTAL_MAX_LOGINS", 2)
