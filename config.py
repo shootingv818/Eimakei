@@ -10,6 +10,11 @@ import os
 from pathlib import Path
 
 
+# Populated by _load_dotenv() and reported by the panel's config card, so the
+# owner can see the traps below without shell access.
+DOTENV_WARNINGS: list[str] = []
+
+
 def _load_dotenv(path: str = ".env") -> None:
     """Minimal .env loader so we don't add a dependency.
 
@@ -17,11 +22,27 @@ def _load_dotenv(path: str = ".env") -> None:
     Inline comments after an unquoted value are stripped (dotenv-style: a ``#``
     preceded by whitespace), so ``KEY=240   # note`` yields ``240`` and not
     ``240   # note``. A ``#`` inside a quoted value is kept verbatim.
+
+    FIRST OCCURRENCE WINS -- and that is the trap this function now reports.
+    The assignment is guarded by ``key not in os.environ``, i.e. setdefault
+    semantics, so:
+
+      * if a key appears TWICE in .env, the FIRST line is the effective one and
+        every later line is dead. Editing the copy you happened to find changes
+        nothing.
+      * an EMPTY first occurrence (``API_ID=``) still counts as "set", so it
+        beats a real value added further down the file. This is exactly how a
+        filled-in .env produced "Your API ID or Hash cannot be empty": the
+        credentials had been appended to the END, under the empty placeholders.
+
+    Both cases used to be completely silent. They are now collected into
+    DOTENV_WARNINGS, printed at startup, and shown on the panel's config card.
     """
     p = Path(path)
     if not p.is_file():
         return
-    for raw in p.read_text(encoding="utf-8").splitlines():
+    seen: dict[str, tuple[int, str]] = {}
+    for lineno, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -40,8 +61,36 @@ def _load_dotenv(path: str = ".env") -> None:
                     value = value[:i]
                     break
             value = value.strip()
-        if key and key not in os.environ:
-            os.environ[key] = value
+        if not key:
+            continue
+        if key in seen:
+            first_line, first_val = seen[key]
+            if first_val != value:
+                DOTENV_WARNINGS.append(
+                    f"{key}: line {first_line} sets {first_val!r} and is the "
+                    f"EFFECTIVE value; line {lineno} sets {value!r} and is "
+                    f"ignored (first occurrence wins)")
+            else:
+                DOTENV_WARNINGS.append(
+                    f"{key}: duplicated on lines {first_line} and {lineno} "
+                    f"(same value, harmless but confusing)")
+            continue
+        seen[key] = (lineno, value)
+        if key in os.environ:
+            # A real environment variable (systemd Environment=, docker -e,
+            # `FOO=1 python ...`) outranks the file. Not a problem, but it is
+            # the other reason an edited .env can appear to do nothing.
+            if os.environ[key] != value:
+                DOTENV_WARNINGS.append(
+                    f"{key}: .env line {lineno} says {value!r} but the process "
+                    f"environment already has {os.environ[key]!r}, which wins")
+            continue
+        if value == "":
+            DOTENV_WARNINGS.append(
+                f"{key}: line {lineno} is EMPTY and still counts as set, so a "
+                f"value for {key} added later in the file is ignored. Fill this "
+                f"line in instead of appending a new one.")
+        os.environ[key] = value
 
 
 _load_dotenv()

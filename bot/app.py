@@ -1740,6 +1740,11 @@ def main() -> None:
             + ". Set them in .env (see .env.example)."
         )
     print("[bot] starting Telegram panel...", flush=True)
+    # Surface .env traps. A duplicated key, or an empty placeholder shadowing a
+    # value added lower down, used to be completely silent -- the setting simply
+    # had no effect and there was nothing to grep for.
+    for w in config.DOTENV_WARNINGS:
+        print(f"[env] {w}", flush=True)
     # Boot sweep: a login that died with the process (crash, kill, reboot) never
     # reached its own cleanup, so its `_pending_*` directory is still on disk
     # taking up space. list_accounts() already hides it; this reclaims it.
