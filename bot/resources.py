@@ -158,7 +158,9 @@ def memory() -> dict:
     """
     out: dict = {"total": None, "available": None, "used": None,
                  "swap_total": None, "swap_free": None,
-                 "cgroup_limit": None, "shm_total": None, "shm_free": None}
+                 "cgroup_limit": None, "shm_total": None, "shm_free": None,
+                 "effective_total": None, "effective_available": None,
+                 "used_pct": None}
     raw = _read("/proc/meminfo")
     if raw:
         vals: dict[str, int] = {}
@@ -187,6 +189,22 @@ def memory() -> dict:
             if 0 < lim < (1 << 62):
                 out["cgroup_limit"] = lim
             break
+
+    # A COHERENT pair for everything that has to answer "how much room is left".
+    # Raw readings are kept above, but they cannot be mixed: /proc/meminfo reports
+    # the HOST, so inside a container "28 GB available" sits next to a 1 GB
+    # ceiling, and printing them together gives "7.2GB free of 1.0GB". Whichever
+    # ceiling is lower is the one that actually kills a browser.
+    out["effective_total"] = out["cgroup_limit"] or out["total"]
+    avail = out["available"]
+    if out["cgroup_limit"] and out["used"] is not None:
+        room = max(0, out["cgroup_limit"] - out["used"])
+        avail = room if avail is None else min(avail, room)
+    out["effective_available"] = avail
+    if out["effective_total"] and out["used"] is not None:
+        out["used_pct"] = round(out["used"] * 100.0 / out["effective_total"], 1)
+    else:
+        out["used_pct"] = None
 
     # Chromium is unhappy with a tiny /dev/shm; --disable-dev-shm-usage exists
     # in capture/browser.py precisely because of that, so surface the size.
@@ -348,11 +366,9 @@ def headroom(warm: int = 0, max_open: int | None = None) -> dict:
     """
     mem = memory()
     d = disk()
-    limit = mem.get("cgroup_limit")
-    avail = mem.get("available")
-    if limit and mem.get("used") is not None:
-        # Inside a container the cgroup ceiling, not host RAM, is what kills us.
-        avail = min(avail if avail is not None else limit, max(0, limit - mem["used"]))
+    # memory() already reconciles host RAM with any cgroup ceiling, so there is
+    # one place that decides "how much is really left" instead of two.
+    avail = mem.get("effective_available")
     fits_ram = int(avail // BROWSER_RAM_BYTES) if avail else 0
     out = {
         "warm": warm,

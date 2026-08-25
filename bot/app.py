@@ -27,6 +27,7 @@ from bot import contacts_store
 from bot import direct_ctx
 from bot import pending_profile
 from bot import progress_store
+from bot import resources
 from bot.store import store
 from bot.runner import manager, expand_range
 from capture.pool import pool as session_pool
@@ -339,8 +340,22 @@ def kb_home():
          Button.inline("🚀 Multi Send", b"multi:open:0")],
         [Button.inline("📝 Content", b"menu:content"),
          Button.inline("⚙ Settings", b"menu:settings")],
-        [Button.inline("➕ Add Account", b"acc:add"),
-         Button.inline("🔄 Refresh", b"menu:home")],
+        [Button.inline("📊 Resources", b"res:open"),
+         Button.inline("➕ Add Account", b"acc:add")],
+        [Button.inline("🔄 Refresh", b"menu:home")],
+    ]
+
+
+def kb_resources():
+    """Resource card actions.
+
+    The cache sweep is here as well as in Settings because this is the card that
+    tells you it is needed.
+    """
+    return [
+        [Button.inline("🧹 Clear Caches", b"res:cache"),
+         Button.inline("🔄 Refresh", b"res:open")],
+        [Button.inline("⬅ Back", b"menu:home")],
     ]
 
 
@@ -497,10 +512,28 @@ def kb_settings():
          Button.inline(f"🔧 Engine: {_ENGINE_MARK.get(store.engine, store.engine)}",
                        b"set:cat:engine")],
         [Button.inline("👥 Contacts & Boost", b"set:cat:contacts")],
+        [Button.inline("🧹 Resource Guard", b"set:cat:resources")],
         [Button.inline("🏠 Browser Standby", b"set:pool"),
          Button.inline(f"🌐 Portal: {'ON' if store.portal_enabled else 'OFF'}",
                        b"set:portal")],
         [Button.inline("⬅ Back", b"menu:home")],
+    ]
+
+
+def kb_set_resources():
+    """Resource guard: reclaim disk without ever costing a login.
+
+    Two tiers, deliberately separated because their consequences differ:
+      * Clear Caches      -- cache only, nobody logs out. One tap.
+      * Drop Dead Profiles -- deletes profiles with NO session on disk. These
+        are abandoned logins and logged-out shells, so there is nothing to lose,
+        but it removes accounts from the panel and therefore asks first.
+    """
+    return [
+        [Button.inline("🧹 Clear Caches", b"res:cache"),
+         Button.inline("📊 Resources", b"res:open")],
+        [Button.inline("🗂 Dead Profiles", b"res:dead")],
+        [Button.inline("⬅ Settings", b"menu:settings")],
     ]
 
 
@@ -553,15 +586,39 @@ _SETTINGS_CATS = {
     "sending": kb_set_sending,
     "engine": kb_set_engine,
     "contacts": kb_set_contacts,
+    "resources": kb_set_resources,
 }
 
 
 # ---- panel renderers ---------------------------------------------------
 
+async def resource_snapshot(accounts: list[str] | None = None) -> dict:
+    """Server resource reading for the cards.
+
+    Walking every browser profile is disk I/O measured in thousands of files, so
+    it runs in a thread: doing it on the event loop would stall the live cards of
+    any job in flight, and a resource card that blocks a send is not an
+    improvement.
+    """
+    accs = list_accounts() if accounts is None else accounts
+    try:
+        status = session_pool.status()
+    except Exception as exc:  # noqa: BLE001 - the pool must never break a card
+        print(f"[res] pool status unavailable: {type(exc).__name__}: {exc}",
+              flush=True)
+        status = {}
+    return await asyncio.to_thread(resources.snapshot, accs, status)
+
+
 async def home_text() -> str:
     ping = await server_ping_ms()
     accounts = list_accounts()
     counts = [contacts_store.count(a) for a in accounts]
+    try:
+        snap = await resource_snapshot(accounts)
+    except Exception as exc:  # noqa: BLE001 - never lose the home card over this
+        print(f"[res] snapshot failed: {type(exc).__name__}: {exc}", flush=True)
+        snap = None
     return cards.panel_home(
         len(accounts), sum(1 for n in counts if n),
         store.account_phone(store.active_account) if store.active_account else None,
@@ -570,6 +627,7 @@ async def home_text() -> str:
         running=len(manager.active_jobs()),
         content=store.content_summary() if store.content.get("kind") else None,
         last_run=store.last_run,
+        resources=snap,
     )
 
 
@@ -749,6 +807,75 @@ def settings_text() -> str:
 
 
 # ---- command + callback handlers ---------------------------------------
+
+async def _sweep_caches(event, accounts: list[str] | None = None,
+                        label: str = "all accounts") -> None:
+    """Delete regenerable browser cache, keeping every session intact.
+
+    Two rules decide the whole design:
+
+    1. ONLY cache directories are touched (bot/resources.CACHE_DIR_NAMES). The
+       Eitaa session lives in IndexedDB, which is on the protected list, so this
+       frees gigabytes and logs NOBODY out. That is what makes it safe as a
+       one-tap button instead of a typed confirmation.
+    2. An account whose browser is OPEN is skipped, not swept. Removing cache
+       from under a running Chromium risks corrupting the profile - i.e. the very
+       session we are protecting. A warm-but-idle session is closed first (that
+       is free: it would have expired anyway), while an account holding a LEASE
+       is in the middle of a job and is left alone entirely.
+    """
+    accs = list_accounts() if accounts is None else accounts
+    try:
+        status = session_pool.status()
+    except Exception:  # noqa: BLE001
+        status = {}
+    leased = {a for a, v in (status.get("accounts") or {}).items()
+              if v.get("leased")}
+    busy = sorted({a for a in accs if a in leased or manager.is_busy(a)})
+    targets = [a for a in accs if a not in busy]
+
+    await event.edit(cards.card(
+        "🧹 CLEARING CACHES",
+        [("Scope", label), ("Accounts", len(targets)),
+         ("Skipped", f"{len(busy)} busy" if busy else None)],
+        footer="Closing idle browsers first, then deleting cache only. "
+               "No account is logged out by this."))
+
+    freed_total = 0
+    errors: list[str] = []
+    swept = 0
+    for acc in targets:
+        # Close an idle warm session so nothing is writing into the directory.
+        try:
+            await session_pool.close_all(acc)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{acc}: could not close browser: "
+                          f"{type(exc).__name__}: {exc}")
+            continue
+        freed, errs = await asyncio.to_thread(resources.purge_cache, acc)
+        freed_total += freed
+        errors.extend(errs)
+        swept += 1
+
+    rows = [
+        ("Freed", resources.fmt_bytes(freed_total)),
+        ("Swept", f"{swept} of {len(accs)} accounts"),
+    ]
+    if busy:
+        rows.append(("Skipped", f"{len(busy)} busy: " + ", ".join(busy[:4])
+                     + (f" +{len(busy) - 4}" if len(busy) > 4 else "")))
+    # Errors are shown, never counted as success: a sweep that could not delete
+    # something must not report a clean number.
+    if errors:
+        rows.append(("Errors", len(errors)))
+    title = "✅ CACHES CLEARED" if not errors else "⚠️ CACHES CLEARED WITH ERRORS"
+    footer = ("Sessions untouched - nobody has to log in again."
+              if not errors else
+              "Sessions untouched. Failures below:\n" + "\n".join(
+                  f"• {cards.sanitize(e, 160)}" for e in errors[:6]))
+    await event.edit(cards.card(title, rows, footer=footer),
+                     buttons=kb_resources())
+
 
 async def show_home(event, edit=False):
     text = await home_text()
@@ -967,6 +1094,77 @@ async def _handle_callback(event):
             return await event.answer(f"Portal unavailable: {type(exc).__name__}", alert=True)
     if data.startswith("portal:"):
         return await _handle_portal_cb(event, data)
+
+    # ---- resources ----
+    if data == "res:open":
+        snap = await resource_snapshot()
+        return await event.edit(cards.resources_card(snap), buttons=kb_resources())
+    if data == "res:cache":
+        return await _sweep_caches(event)
+    if data == "res:dead":
+        accs = list_accounts()
+        dead = await asyncio.to_thread(
+            lambda: [a for a in accs if not resources.has_session(a)])
+        # Never offer to delete something a job is using, whatever its disk says.
+        dead = [a for a in dead if not manager.is_busy(a)]
+        if not dead:
+            return await event.answer(
+                "No dead profiles: every account has a session on disk.",
+                alert=True)
+        sizes = await asyncio.to_thread(resources.profile_report, dead)
+        total = sum(r["total"] for r in sizes)
+        return await event.edit(
+            cards.card(
+                "🗂 DEAD PROFILES",
+                [("Found", f"{len(dead)} with no session on disk"),
+                 ("Disk", resources.fmt_bytes(total))],
+                footer=("These profiles hold no Eitaa session, so they are "
+                        "abandoned logins or accounts that were logged out - "
+                        "there is no session to lose.\n\n"
+                        + "\n".join(f"• {r['account']} · "
+                                    f"{resources.fmt_bytes(r['total'])}"
+                                    for r in sizes[:10])
+                        + (f"\n• +{len(sizes) - 10} more" if len(sizes) > 10 else "")
+                        + "\n\nDeleting removes them from the panel. "
+                          "An account listed here that you believe IS logged in "
+                          "should be checked with 🩺 Session Check first: this "
+                          "reads the disk, not Eitaa.")),
+            buttons=[
+                [Button.inline(f"🗑 Delete {len(dead)} profiles", b"res:dead:go")],
+                [Button.inline("⬅ Back", b"set:cat:resources")],
+            ])
+    if data == "res:dead:go":
+        accs = list_accounts()
+        dead = await asyncio.to_thread(
+            lambda: [a for a in accs if not resources.has_session(a)])
+        dead = [a for a in dead if not manager.is_busy(a)]
+        removed, failed, freed = [], [], 0
+        for acc in dead:
+            try:
+                await session_pool.close_all(acc)
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"{acc}: could not close browser: "
+                              f"{type(exc).__name__}: {exc}")
+                continue
+            size = await asyncio.to_thread(resources.du, config.profile_dir(acc))
+            try:
+                await asyncio.to_thread(delete_account_files, acc)
+                removed.append(acc)
+                freed += size
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"{acc}: {type(exc).__name__}: {exc}")
+        rows = [("Removed", len(removed)), ("Freed", resources.fmt_bytes(freed))]
+        if failed:
+            rows.append(("Errors", len(failed)))
+        return await event.edit(
+            cards.card(
+                "🗂 DEAD PROFILES REMOVED" if not failed
+                else "⚠️ DEAD PROFILES - PARTIAL",
+                rows,
+                footer=("\n".join(f"• {cards.sanitize(f, 160)}" for f in failed[:6])
+                        if failed else
+                        "Only profiles without a session were removed.")),
+            buttons=kb_set_resources())
     if data.startswith("set:cat:"):
         cat = data.split(":", 2)[2]
         kb = _SETTINGS_CATS.get(cat)
