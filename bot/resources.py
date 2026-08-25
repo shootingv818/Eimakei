@@ -62,8 +62,8 @@ CACHE_DIR_NAMES = frozenset({
     "extensions_crx_cache",
 })
 
-#: Anything that carries the login. NEVER deleted by a cache sweep, and used to
-#: tell "this profile has a session" from "this profile is an empty shell".
+#: Anything that carries the login. NEVER deleted by a cache sweep. Deliberately
+#: broad: it costs nothing to keep a file, and being wrong here costs an SMS code.
 SESSION_NAMES = frozenset({
     "IndexedDB",         # <- the Eitaa session itself
     "Local Storage",
@@ -73,6 +73,19 @@ SESSION_NAMES = frozenset({
     "Preferences",
     "Login Data",
 })
+
+#: Where the Eitaa session actually lives. Used as EVIDENCE that a login
+#: completed, which is a different question from "what must never be deleted".
+#:
+#: SESSION_NAMES cannot answer it: Chromium writes Preferences (a populated JSON
+#: document) and creates the Cookies SQLite file with its schema on the very
+#: first launch of a persistent context, before any login. Using that set as
+#: evidence made every profile look logged in -- including the abandoned ones the
+#: Dead Profiles feature exists to find -- so the feature was inert.
+#:
+#: The real marker is an IndexedDB origin directory for Eitaa carrying bytes.
+_EVIDENCE_PARENT = "IndexedDB"
+_EVIDENCE_HINT = "eitaa"
 
 
 def _fmt(n: float | None) -> str:
@@ -296,34 +309,54 @@ def _cache_dirs_in(profile: Path) -> list[Path]:
     return found
 
 
-def has_session(account: str) -> bool:
-    """True when this profile contains Eitaa session storage on disk.
+def session_state(account: str) -> str | None:
+    """Is a login stored in this profile? "yes", "no", or None for unknown.
 
-    HEURISTIC, and deliberately named so. It answers "is there a session here at
-    all", not "is that session still accepted by Eitaa" - only opening the app
-    can answer the second one (session_check/ does that, and needs a browser).
-    A profile with no IndexedDB has definitely never completed a login; one WITH
-    IndexedDB may still have been invalidated server-side.
+    HEURISTIC, and deliberately named so. It answers "is a session stored here",
+    NOT "does Eitaa still accept it" -- only opening the app can answer that, and
+    session_check/ does exactly that with a browser.
+
+    THREE outcomes, not two. An I/O or permission error is reported as unknown
+    rather than folded into "no", because a caller that deletes on "no" would
+    otherwise destroy a perfectly good account -- profile, cached contacts, sent
+    ledger, saved peers and boost history -- because a directory was briefly
+    unreadable.
+
+    Evidence is an Eitaa IndexedDB origin directory carrying bytes; see
+    _EVIDENCE_PARENT for why the broader SESSION_NAMES set cannot be used.
     """
     p = config.profile_dir(account)
     if not p.is_dir():
-        return False
-    for dirpath, dirnames, filenames in os.walk(p, topdown=True, onerror=None):
-        for name in list(dirnames) + list(filenames):
-            if name not in SESSION_NAMES:
-                continue
-            # PRESENCE IS NOT ENOUGH: Chromium creates these directories on the
-            # very first launch, so an abandoned login leaves an empty
-            # IndexedDB/ behind. Only actual BYTES mean a session was stored.
-            target = Path(dirpath) / name
-            try:
-                size = du(target) if target.is_dir() else target.stat().st_size
-            except OSError:
-                continue
-            if size > 0:
-                return True
+        return "no"
+    unreadable = False
+
+    def _onerror(_exc: OSError) -> None:
+        nonlocal unreadable
+        unreadable = True
+
+    for dirpath, dirnames, _filenames in os.walk(p, topdown=True,
+                                                 onerror=_onerror):
+        if Path(dirpath).name == _EVIDENCE_PARENT:
+            for origin in list(dirnames):
+                if _EVIDENCE_HINT not in origin.lower():
+                    continue
+                target = Path(dirpath) / origin
+                try:
+                    if du(target) > 0:
+                        return "yes"
+                except OSError:
+                    unreadable = True
         dirnames[:] = [d for d in dirnames if d not in CACHE_DIR_NAMES]
-    return False
+    return None if unreadable else "no"
+
+
+def has_session(account: str) -> bool:
+    """session_state() as a plain bool, treating unknown as "yes".
+
+    Erring towards "there is a session" is the safe direction for every current
+    caller: it keeps a profile rather than offering it for deletion.
+    """
+    return session_state(account) != "no"
 
 
 def profile_report(accounts: list[str]) -> list[dict]:
@@ -332,13 +365,32 @@ def profile_report(accounts: list[str]) -> list[dict]:
     for acc in accounts:
         p = config.profile_dir(acc)
         cache = sum(du(c) for c in _cache_dirs_in(p))
+        state = session_state(acc)
         rows.append({
             "account": acc,
             "total": du(p),
             "cache": cache,
-            "has_session": has_session(acc),
+            "session": state,                    # "yes" | "no" | None (unknown)
+            "has_session": state != "no",        # safe direction: unknown -> keep
         })
     return rows
+
+
+def dead_profiles(accounts: list[str]) -> tuple[list[str], list[str]]:
+    """(definitely no session, could not be determined).
+
+    Only the first list is safe to delete. The second is surfaced so an unreadable
+    profile is visible rather than silently treated as either.
+    """
+    dead: list[str] = []
+    unknown: list[str] = []
+    for acc in accounts:
+        state = session_state(acc)
+        if state == "no":
+            dead.append(acc)
+        elif state is None:
+            unknown.append(acc)
+    return dead, unknown
 
 
 def purge_cache(account: str) -> tuple[int, list[str]]:
@@ -426,7 +478,9 @@ def snapshot(accounts: list[str] | None = None,
             "total": sum(p["total"] for p in profiles),
             "cache": sum(p["cache"] for p in profiles),
             "without_session": [p["account"] for p in profiles
-                                if not p["has_session"]],
+                                if p["session"] == "no"],
+            "unknown_session": [p["account"] for p in profiles
+                                if p["session"] is None],
             "rows": profiles,
         },
         "pool": {"warm": warm, "max_open": max_open,

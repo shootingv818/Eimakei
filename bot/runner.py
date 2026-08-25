@@ -486,6 +486,25 @@ class JobManager:
     def is_busy(self, account: str) -> bool:
         return account in self._busy
 
+    def reserve(self, account: str) -> bool:
+        """Claim an account for maintenance (cache sweep, profile deletion).
+
+        Uses the same `_busy` set the jobs use, so a reservation genuinely blocks
+        a job from starting rather than merely hoping none does. Without it,
+        checking `is_busy` and then spending a minute deleting files is a race the
+        maintenance side loses: the check passes, a send starts, and the files go
+        out from under a live browser.
+
+        Returns False if the account was already taken.
+        """
+        if account in self._busy:
+            return False
+        self._busy.add(account)
+        return True
+
+    def release(self, account: str) -> None:
+        self._busy.discard(account)
+
     def active_jobs(self) -> list[Job]:
         return [j for j in self._jobs.values() if j.task and not j.task.done()]
 
@@ -668,6 +687,7 @@ class JobManager:
         async def prepare(acc: str, phone: str) -> None:
             known = contacts_store.count(acc)
             prep_error: str | None = None
+            prep_stopped = False
             if not known:
                 async with prep_gate:
                     if multi.stop:
@@ -679,6 +699,7 @@ class JobManager:
                         await save_job.task
                     except asyncio.CancelledError:
                         multi.ask_stop()
+                        prep_stopped = True
                         prep_error = "stopped while reading contacts"
                     except Exception as exc:  # noqa: BLE001
                         # This used to be `pass`, with the comment "a failure
@@ -702,6 +723,13 @@ class JobManager:
                 # The read may have failed on a retry yet still left a usable
                 # cached list; if there are contacts, the account can send.
                 await agg.update(acc, total=known, state="pending", force=True)
+            elif prep_stopped:
+                # A Force Stop is not a failure. There is a distinct state with
+                # its own mark and word, and reporting "1 failed" for something
+                # the owner asked for is exactly the kind of dishonest summary
+                # this change set is trying to remove.
+                await agg.update(acc, total=0, state="stopped",
+                                 reason=prep_error, force=True)
             elif prep_error:
                 # Zero contacts AND a real error -> failed, with the reason, not
                 # a cheerful queue entry that will silently deliver nothing.
@@ -740,7 +768,7 @@ class JobManager:
             # `state="running"` below would overwrite the recorded reason, which
             # is how the failure used to disappear.
             prep_row = agg.rows.get(acc, {})
-            if prep_row.get("state") in ("failed", "no_targets"):
+            if prep_row.get("state") in ("failed", "no_targets", "stopped"):
                 done_count += 1
                 await report(cards.multi_account_done(
                     phone, done_count, len(accounts),
@@ -1780,7 +1808,6 @@ class JobManager:
             if stages is not None:
                 stages.stop()
             self._logins.pop(account, None)
-            self._busy.discard(account)
             # Settle the pending profile. This runs for EVERY exit -- success,
             # early return, exception, and the CancelledError a Force Stop
             # raises -- which is the whole point: the old code had no path that
@@ -1788,6 +1815,14 @@ class JobManager:
             if not relogin:
                 await self._settle_pending_profile(work_account, account,
                                                    login_ok, report)
+            # Release the account only AFTER settling. Releasing first left a
+            # window: settling closes a Chromium, so it takes seconds, and a
+            # second Add Account for the same phone was accepted during it. That
+            # second login saw no real profile yet, built its own pending
+            # directory, and on success hit promote()'s "target already exists"
+            # branch -- which is written for a re-login and would have discarded
+            # the NEWER session in favour of the one just promoted.
+            self._busy.discard(account)
 
     async def _settle_pending_profile(self, work_account: str, account: str,
                                       login_ok: bool, report: Report) -> None:
@@ -1813,10 +1848,15 @@ class JobManager:
                 return
             # A login that worked but whose profile could not be put in place is
             # NOT a success: the account would be missing from the panel with no
-            # explanation. Say so, with the real reason.
+            # explanation. Say so, with the real reason -- and say that the
+            # session is still on disk, because the boot sweep now promotes a
+            # pending profile that holds one instead of deleting it, so a restart
+            # repairs this rather than costing another SMS code.
             await report(cards.error_card(
                 "login_promote", account, code="promote_failed", detail=why,
-                phase="after_login"))
+                phase="after_login",
+                extra="The session is still on disk; restarting the bot will "
+                      "promote it. Do not delete profiles/ by hand."))
             return
 
         ok, why = pending_profile.discard(work_account)

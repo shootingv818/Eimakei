@@ -117,6 +117,17 @@ WantedBy=multi-user.target
 EOF
 echo "wrote eimakei-bot.service"
 
+# ---- retire the predecessor -------------------------------------------
+# This project was renamed from Mkwlsoso. On a host that already runs the old
+# unit, starting ours without stopping it leaves TWO bots polling the SAME
+# BOT_TOKEN (so callbacks are handled twice or lost) and two job managers each
+# willing to launch a ~900 MB Chromium. Retire it first.
+if systemctl list-unit-files 2>/dev/null | grep -q '^mkwlsoso-bot\.service'; then
+  echo "found the old mkwlsoso-bot.service -> stopping and disabling it"
+  systemctl disable --now mkwlsoso-bot.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/mkwlsoso-bot.service
+fi
+
 systemctl daemon-reload
 
 # Enable for boot; start now only if the resource isn't already in use so we

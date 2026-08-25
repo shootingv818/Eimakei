@@ -622,6 +622,11 @@ def resources_card(snap: dict) -> str:
     if stale:
         shown = ", ".join(stale[:3]) + (f" +{len(stale) - 3}" if len(stale) > 3 else "")
         stale_txt = f"{len(stale)} with no session on disk: {shown}"
+    # An unreadable profile is neither logged in nor dead, and saying so is the
+    # point: it is the state in which deleting would destroy a good account.
+    unknown = prof.get("unknown_session") or []
+    unknown_txt = (f"{len(unknown)} profile(s) could not be read"
+                   if unknown else None)
 
     lines = [
         "📊 SERVER RESOURCES",
@@ -644,6 +649,7 @@ def resources_card(snap: dict) -> str:
             ("Profiles", prof_txt),
             ("Cache", cache_txt),
             ("Idle", stale_txt),
+            ("Unreadable", unknown_txt),
         ]),
         DIVIDER,
     ]
@@ -1016,12 +1022,17 @@ def error_card(where: str, account: str | None = None, target: str | None = None
                code: str | None = None, detail: str | None = None,
                trace_id: str | None = None, engine: str | None = None,
                phase: str | None = None, sent: int | None = None,
-               total: int | None = None, attempt: str | None = None) -> str:
+               total: int | None = None, attempt: str | None = None,
+               extra: str | None = None) -> str:
     """An error, plus the first thing worth doing about it.
 
     `Fix` is derived from the code so the card is actionable on its own instead of
     being a code you then have to come and ask about. `Trace`/`Where`/`Phase`
     together say exactly which part of which job produced it.
+
+    `extra` is for a caller that knows something the code alone cannot say --
+    typically that recovery is automatic, so the owner does not "fix" it by
+    deleting the very data that would have been recovered.
     """
     return card(
         "⚠️ ERROR",
@@ -1038,6 +1049,7 @@ def error_card(where: str, account: str | None = None, target: str | None = None
             ("Code   ", code),
             ("Detail ", sanitize(detail, 400) if detail else None),
             ("Fix    ", code_hint(code)),
+            ("Note   ", extra),
             ("Time   ", now_hms()),
         ],
         footer=debug_line(trace=trace_id, where=where, phase=phase, code=code,

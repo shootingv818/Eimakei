@@ -127,16 +127,69 @@ def discard(pending: str) -> tuple[bool, str]:
     return True, ""
 
 
-def sweep() -> tuple[list[str], list[str]]:
-    """Remove pending profiles left behind by a crash or a kill.
+def rescue(pending: str) -> tuple[bool, str]:
+    """Promote a crashed-but-successful login to its real account name.
 
-    Called once at startup. Returns (removed, failed) so the caller can report
-    both - a sweep that could not delete something must not look like a clean
-    one.
+    The window this exists for: Eitaa accepts the code, so the profile now holds
+    a session, and the process dies before the login job's finally block runs --
+    an OOM kill on a small host, a systemctl restart, a reboot. The directory is
+    still called _pending_*, and deleting it would throw away the only copy of
+    that session and cost another SMS code.
     """
+    phone = phone_of(pending)
+    if not phone:
+        return False, f"{pending} does not carry a phone number"
+    return promote(pending, phone)
+
+
+def sweep() -> tuple[list[str], list[str], list[str]]:
+    """Settle pending profiles left behind by a crash or a kill.
+
+    Called once at startup. A pending directory means a login that never reached
+    its own cleanup, and there are two very different cases:
+
+      * it holds a session  -> the code HAD been accepted. Promote it, do not
+        delete it. Deleting was the old behaviour and it silently cost the owner
+        an account plus a fresh SMS code.
+      * it holds no session -> a genuinely abandoned attempt. Remove it.
+
+    A profile whose state cannot be read is left alone: unknown is not "no".
+
+    Returns (rescued, removed, failed). All three are reported, because a sweep
+    that could not finish must not look like a clean one.
+    """
+    from bot.resources import session_state
+
+    rescued: list[str] = []
     removed: list[str] = []
     failed: list[str] = []
     for name in list_pending():
+        try:
+            state = session_state(name)
+        except Exception as exc:  # noqa: BLE001 - never let this abort startup
+            failed.append(f"{name}: could not inspect: {type(exc).__name__}: {exc}")
+            print(f"[pending] cannot inspect {name}: {exc}", flush=True)
+            continue
+
+        if state == "yes":
+            ok, why = rescue(name)
+            if ok:
+                rescued.append(name)
+                print(f"[pending] RESCUED {name}: it holds a session, promoted to "
+                      f"{phone_of(name)}" + (f" ({why})" if why else ""), flush=True)
+            else:
+                failed.append(f"{name}: holds a session but could not be "
+                              f"promoted: {why}")
+                print(f"[pending] {name} holds a session but promote failed: "
+                      f"{why}; LEAVING IT IN PLACE", flush=True)
+            continue
+
+        if state is None:
+            failed.append(f"{name}: session state unreadable, left in place")
+            print(f"[pending] {name}: cannot tell whether it holds a session; "
+                  f"leaving it alone", flush=True)
+            continue
+
         ok, why = discard(name)
         if ok:
             removed.append(name)
@@ -144,7 +197,7 @@ def sweep() -> tuple[list[str], list[str]]:
         else:
             failed.append(f"{name}: {why}")
             print(f"[pending] could not sweep {name}: {why}", flush=True)
-    return removed, failed
+    return rescued, removed, failed
 
 
 def dir_size_bytes(name: str) -> int:
