@@ -45,7 +45,6 @@ import os
 import re
 import secrets
 import shutil
-from pathlib import Path
 
 from config import config
 
@@ -149,15 +148,9 @@ def sweep() -> tuple[list[str], list[str]]:
 
 
 def dir_size_bytes(name: str) -> int:
-    """Disk used by one profile directory. 0 if it cannot be read."""
-    total = 0
-    root = config.profile_dir(name)
-    if not root.is_dir():
-        return 0
-    for dirpath, _dirnames, filenames in os.walk(root, onerror=None):
-        for fn in filenames:
-            try:
-                total += os.stat(Path(dirpath) / fn).st_size
-            except OSError:
-                continue
-    return total
+    """Disk used by one profile directory. 0 if it cannot be read.
+
+    Thin wrapper so there is ONE directory-size implementation in the project.
+    """
+    from bot.resources import du
+    return du(config.profile_dir(name))
