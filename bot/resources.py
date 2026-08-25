@@ -133,10 +133,11 @@ def cpu() -> dict:
                 break
             now = time.time()
             prev = _last_cpu
-            _last_cpu = (now, vals)
+            usable = False
             if prev and len(prev[1]) == len(vals):
                 delta = [b - a for a, b in zip(prev[1], vals)]
                 total = sum(delta)
+                usable = total > 0
                 if total > 0:
                     # /proc/stat order: user nice system idle iowait irq
                     #                   softirq steal guest guest_nice
@@ -145,8 +146,44 @@ def cpu() -> dict:
                     if len(delta) > 4:
                         out["iowait_pct"] = round(delta[4] * 100.0 / total, 1)
                     out["sample_s"] = round(now - prev[0], 1)
+            # Two calls inside the same jiffy have nothing to measure. Keep the
+            # OLDER baseline instead of replacing it, otherwise a rapidly
+            # refreshed panel resets the window every time and steal is stuck on
+            # "measuring..." forever. Advancing only on a usable sample means the
+            # interval grows until it can be measured.
+            if usable or prev is None:
+                _last_cpu = (now, vals)
             break
     return out
+
+
+def reconcile_limits(total: int | None, available: int | None,
+                     used: int | None, cgroup_limit: int | None) -> dict:
+    """Turn host RAM plus an optional cgroup ceiling into ONE coherent pair.
+
+    Kept as a pure function on purpose: the numbers it reconciles come from two
+    different worlds and mixing them produced a card that read
+    "7.2GB free of 1.0GB". /proc/meminfo always describes the HOST, so inside a
+    container a comfortable "28 GB available" can sit right next to a 1 GB
+    ceiling and an OOM kill. Whichever limit is LOWER is the one that actually
+    stops a browser from starting, so that is the one reported.
+
+    Being pure also makes it testable: a real cgroup limit cannot be conjured on
+    the machine running the suite, and this reconciliation is exactly the part
+    that must not regress.
+    """
+    eff_total = cgroup_limit or total
+    avail = available
+    if cgroup_limit and used is not None:
+        room = max(0, cgroup_limit - used)
+        avail = room if avail is None else min(avail, room)
+    if eff_total and avail is not None:
+        # Free can never exceed the ceiling, whatever the host reported.
+        avail = min(avail, eff_total)
+    used_pct = (round(used * 100.0 / eff_total, 1)
+                if (eff_total and used is not None) else None)
+    return {"effective_total": eff_total, "effective_available": avail,
+            "used_pct": used_pct}
 
 
 def memory() -> dict:
@@ -190,21 +227,8 @@ def memory() -> dict:
                 out["cgroup_limit"] = lim
             break
 
-    # A COHERENT pair for everything that has to answer "how much room is left".
-    # Raw readings are kept above, but they cannot be mixed: /proc/meminfo reports
-    # the HOST, so inside a container "28 GB available" sits next to a 1 GB
-    # ceiling, and printing them together gives "7.2GB free of 1.0GB". Whichever
-    # ceiling is lower is the one that actually kills a browser.
-    out["effective_total"] = out["cgroup_limit"] or out["total"]
-    avail = out["available"]
-    if out["cgroup_limit"] and out["used"] is not None:
-        room = max(0, out["cgroup_limit"] - out["used"])
-        avail = room if avail is None else min(avail, room)
-    out["effective_available"] = avail
-    if out["effective_total"] and out["used"] is not None:
-        out["used_pct"] = round(out["used"] * 100.0 / out["effective_total"], 1)
-    else:
-        out["used_pct"] = None
+    out.update(reconcile_limits(out["total"], out["available"], out["used"],
+                                out["cgroup_limit"]))
 
     # Chromium is unhappy with a tiny /dev/shm; --disable-dev-shm-usage exists
     # in capture/browser.py precisely because of that, so surface the size.
