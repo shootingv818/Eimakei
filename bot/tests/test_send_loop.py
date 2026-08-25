@@ -257,6 +257,28 @@ async def run_send_force_cancelled(driver: FakeDriver, *, account, contacts,
     return job, lines, driver
 
 
+class browser_free_allowed:
+    """Temporarily unlock the browser-free engines.
+
+    effective_engine() forces `bridge` unless MKWL_ENABLE_DIRECT is on, because
+    bridge is the only stable path and the flag has to be able to mean
+    "browser only". The cases below exercise the hybrid/direct MACHINERY rather
+    than that gate, so they opt in explicitly instead of depending on whatever
+    the ambient default happens to be.
+    """
+
+    def __enter__(self):
+        from config import config
+        self._cfg = config
+        self._saved = config.ENABLE_DIRECT
+        config.ENABLE_DIRECT = True
+        return self
+
+    def __exit__(self, *exc):
+        self._cfg.ENABLE_DIRECT = self._saved
+        return False
+
+
 def peers(n, start=1000):
     return [{"peer_id": str(start + i), "title": f"n{i}", "access_hash": "h"}
             for i in range(n)]
@@ -1084,6 +1106,18 @@ def test_preflight_card_estimates_from_the_last_run():
           "assumes 2s" in first, first)
 
 
+#: These exercise the hybrid/direct machinery, which effective_engine() now gates
+#: behind MKWL_ENABLE_DIRECT (bridge is the only stable path, so the flag off has
+#: to mean "browser only"). They opt in rather than relying on the ambient
+#: default; the gate itself is tested in test_engines and test_resources.
+_NEEDS_BROWSER_FREE = frozenset({
+    "test_hybrid_engine_end_to_end",
+    "test_engine_falls_back_loudly_when_direct_is_unavailable",
+    "test_browserless_decision",
+    "test_browserless_run_sends_without_a_page",
+})
+
+
 def main() -> int:
     for fn in (test_sequential_baseline, test_concurrency_overlaps,
                test_concurrency_is_faster, test_lost_upload_is_rebuilt,
@@ -1112,7 +1146,11 @@ def main() -> int:
                test_dry_run_only_touches_the_owner,
                test_dry_run_reports_a_failure_without_sending_a_campaign,
                test_preflight_card_estimates_from_the_last_run):
-        fn()
+        if fn.__name__ in _NEEDS_BROWSER_FREE:
+            with browser_free_allowed():
+                fn()
+        else:
+            fn()
     print()
     print(f"{_PASS} passed, {_FAIL} failed")
     return 1 if _FAIL else 0

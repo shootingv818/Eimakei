@@ -424,6 +424,12 @@ def live_send_multi(accounts: list[dict], current: str | None, sent: int,
                 head += " · limited"
             lines.append(head)
             lines.append(f"   {bar(done, tot, width=10)}  {done:,}/{tot:,}")
+            # An account that reached nobody must say why, right here. Reading
+            # "0/0" and having to hunt for a separate error card is how a failed
+            # account got mistaken for an empty one.
+            reason = a.get("reason")
+            if reason and state in ("failed", "no_targets", "limited", "stopped"):
+                lines.append(f"   \u21b3 {str(reason)[:70]}")
         hidden = len(finished) - len(finished[-_MULTI_DETAIL_ROWS:])
         tail = []
         if hidden > 0:
@@ -448,6 +454,12 @@ def multi_ready(accounts: list[dict], total: int, kind: str | None = None) -> st
         phone = str(a.get("phone", "")).ljust(width)
         n = int(a.get("total", 0) or 0)
         lines.append(f"{i}. {phone} · {n:,} contacts" + ("" if n else "  ⚠️ none"))
+        # "none" has two very different causes: this account is broken, or it
+        # really has no contacts. Only the reason tells them apart, and it is
+        # needed BEFORE the run starts, not after it delivers nothing.
+        reason = a.get("reason")
+        if not n and reason:
+            lines.append(f"   \u21b3 {str(reason)[:70]}")
     lines += [
         DIVIDER,
         *_rows([
@@ -464,8 +476,14 @@ def multi_ready(accounts: list[dict], total: int, kind: str | None = None) -> st
 
 
 def multi_account_done(phone: str, order: int, of: int, state: str, sent: int,
-                       failed: int, total: int, next_phone: str | None = None) -> str:
-    """Per-account result inside a sequential multi run, plus what comes next."""
+                       failed: int, total: int, next_phone: str | None = None,
+                       reason: str | None = None) -> str:
+    """Per-account result inside a sequential multi run, plus what comes next.
+
+    `reason` is required reading when this account delivered nothing: without it
+    a broken account and an account with an empty address book both printed
+    "0 of 0" and looked the same.
+    """
     mark = _STATE_MARK.get(state, "•")
     word = _STATE_WORD.get(state, state)
     lines = [
@@ -476,6 +494,7 @@ def multi_account_done(phone: str, order: int, of: int, state: str, sent: int,
         *_rows([
             ("Sent  ", f"✅ {sent} of {total}"),
             ("Failed", f"✗ {failed}" if failed else None),
+            ("Reason", reason),
         ]),
         DIVIDER,
         (f"➡️ Moving on to account {order + 1}/{of}: {next_phone}"
@@ -511,15 +530,158 @@ def _ago(ts: float | None) -> str:
     return f"{int(d / 86400)}d ago"
 
 
+def _pressure(pct: float | None, warn: float, crit: float) -> str:
+    """A traffic light for a percentage. Higher = worse."""
+    if pct is None:
+        return "?"
+    if pct >= crit:
+        return "🔴"
+    if pct >= warn:
+        return "🟡"
+    return "🟢"
+
+
+def resources_card(snap: dict) -> str:
+    """Server capacity, and how much of it the browsers are using.
+
+    The bridge engine sends from inside a real Chromium, so "how many browsers
+    fit" IS the capacity of this bot. Every row is therefore tied to a decision:
+    whether another account can run, whether a cache sweep is worth doing, and
+    whether the host is the reason a job feels slow.
+    """
+    from bot.resources import fmt_bytes
+
+    cpu = snap.get("cpu") or {}
+    mem = snap.get("memory") or {}
+    dsk = snap.get("disk") or {}
+    prof = snap.get("profiles") or {}
+    pool = snap.get("pool") or {}
+    head = snap.get("headroom") or {}
+
+    # ---- RAM. resources.memory() has already reconciled host RAM with any
+    # cgroup ceiling, so free-of-total is always a coherent pair here.
+    ram_pct = mem.get("used_pct")
+    ram_txt = (f"{fmt_bytes(mem.get('effective_available'))} free of "
+               f"{fmt_bytes(mem.get('effective_total'))}")
+    if ram_pct is not None:
+        ram_txt = f"{_pressure(ram_pct, 75, 90)} {ram_txt}  ({ram_pct}% used)"
+    if mem.get("cgroup_limit"):
+        ram_txt += "  ⚠️ cgroup limit"
+
+    # ---- CPU. steal is the single most useful VPS number: it is time the
+    # hypervisor gave to someone else. 158-203s Chromium boots were 30-89% steal.
+    cores = cpu.get("cores")
+    load1 = cpu.get("load1")
+    cpu_txt = f"{cores} core" + ("s" if (cores or 0) != 1 else "")
+    if load1 is not None:
+        per_core = load1 / cores if cores else load1
+        cpu_txt += f" · load {load1:.2f} {_pressure(per_core * 100, 80, 150)}"
+    steal = cpu.get("steal_pct")
+    steal_txt = None
+    if steal is not None:
+        steal_txt = f"{_pressure(steal, 5, 20)} {steal}%"
+        if steal >= 20:
+            steal_txt += "  ← the host is stealing your CPU"
+    elif cpu.get("sample_s") is None:
+        steal_txt = "measuring…"
+
+    # ---- Disk
+    disk_txt = (f"{_pressure(dsk.get('used_pct'), 80, 92)} "
+                f"{fmt_bytes(dsk.get('free'))} free of {fmt_bytes(dsk.get('total'))}"
+                f"  ({dsk.get('used_pct')}% used)")
+
+    # ---- Browsers: the real capacity question for the bridge engine.
+    warm = int(pool.get("warm", 0) or 0)
+    max_open = pool.get("max_open")
+    busy = pool.get("leased") or []
+    br_txt = f"{warm} warm"
+    if max_open:
+        br_txt += f" of {max_open} allowed"
+    if busy:
+        br_txt += f" · {len(busy)} in use"
+    fits = head.get("fits_ram")
+    limit_word = {"ram": "RAM", "disk": "disk space",
+                  "pool_ceiling": "the pool ceiling"}.get(head.get("limit"), "?")
+    room_txt = None
+    if fits is not None and max_open is not None:
+        spare = max(0, max_open - warm)
+        room_txt = (f"{min(spare, fits)} more can start now "
+                    f"(capped by {limit_word})")
+
+    # ---- Profiles: where the disk actually went, and what a sweep would give
+    # back. Reclaimable is cache only, so acting on it logs nobody out.
+    prof_txt = None
+    if prof.get("count"):
+        prof_txt = f"{prof['count']} profiles · {fmt_bytes(prof.get('total'))}"
+    cache_txt = None
+    cache = int(prof.get("cache") or 0)
+    if cache:
+        cache_txt = f"{fmt_bytes(cache)} reclaimable (cache only, no logouts)"
+    stale = prof.get("without_session") or []
+    stale_txt = None
+    if stale:
+        shown = ", ".join(stale[:3]) + (f" +{len(stale) - 3}" if len(stale) > 3 else "")
+        stale_txt = f"{len(stale)} with no session on disk: {shown}"
+    # An unreadable profile is neither logged in nor dead, and saying so is the
+    # point: it is the state in which deleting would destroy a good account.
+    unknown = prof.get("unknown_session") or []
+    unknown_txt = (f"{len(unknown)} profile(s) could not be read"
+                   if unknown else None)
+
+    lines = [
+        "📊 SERVER RESOURCES",
+        DIVIDER,
+        *_rows([
+            ("RAM", ram_txt),
+            ("CPU", cpu_txt),
+            ("Steal", steal_txt),
+            ("Disk", disk_txt),
+            ("Swap", (f"{fmt_bytes(mem.get('swap_free'))} free of "
+                      f"{fmt_bytes(mem.get('swap_total'))}")
+                    if mem.get("swap_total") else "none configured"),
+            ("/dev/shm", fmt_bytes(mem.get("shm_total"))
+                         if mem.get("shm_total") else None),
+        ]),
+        DIVIDER,
+        *_rows([
+            ("Browsers", br_txt),
+            ("Room", room_txt),
+            ("Profiles", prof_txt),
+            ("Cache", cache_txt),
+            ("Idle", stale_txt),
+            ("Unreadable", unknown_txt),
+        ]),
+        DIVIDER,
+    ]
+    # One actionable closing line, chosen by what is actually wrong.
+    if (dsk.get("used_pct") or 0) >= 92:
+        lines.append("🔴 Disk nearly full. Run 🧹 Clear Caches in Settings.")
+    elif ram_pct is not None and ram_pct >= 90:
+        lines.append("🔴 RAM nearly full. Close warm browsers before a big run.")
+    elif steal is not None and steal >= 20:
+        lines.append("🟡 High CPU steal: slow browser boots are the host, not the bot.")
+    elif cache >= 512 * 1024 * 1024:
+        lines.append("🟡 Caches are large. 🧹 Clear Caches frees space, nobody logs out.")
+    else:
+        lines.append("🟢 Healthy.")
+    lines.append(f"🕒 {now_hms()}")
+    return "\n".join(lines)
+
+
 def panel_home(accounts: int, ready: int, active: str | None,
                engine: str | None = None, ping_ms: int | None = None,
                contacts: int | None = None, running: int = 0,
-               content: str | None = None, last_run: dict | None = None) -> str:
+               content: str | None = None, last_run: dict | None = None,
+               resources: dict | None = None) -> str:
     """Home screen: what can send, what is loaded, what happened last.
 
     Deliberately does NOT show "Bot: online" (if it were offline no card would
     arrive), a version string, or a progress bar. Every row here is something the
     owner can act on.
+
+    `resources` adds ONE summary line -- RAM, disk, warm browsers -- because with
+    the bridge engine those three decide whether a run can start at all. The full
+    breakdown lives on its own card (📊 Resources) rather than crowding this one.
     """
     acc_txt = None
     if accounts:
@@ -542,11 +704,32 @@ def panel_home(accounts: int, ready: int, active: str | None,
             bits.append(fmt_duration(float(lr["elapsed"])))
         lr_txt = " · ".join(bits) + f" ({_ago(lr.get('at'))})"
 
+    res_txt = None
+    if resources:
+        from bot.resources import fmt_bytes
+        mem = resources.get("memory") or {}
+        dsk = resources.get("disk") or {}
+        pool = resources.get("pool") or {}
+        ram_pct = mem.get("used_pct")
+        ram_pct = round(ram_pct) if ram_pct is not None else None
+        parts = []
+        if ram_pct is not None:
+            parts.append(f"{_pressure(ram_pct, 75, 90)} RAM {ram_pct}%")
+        if dsk.get("used_pct") is not None:
+            parts.append(f"{_pressure(dsk['used_pct'], 80, 92)} disk "
+                         f"{fmt_bytes(dsk.get('free'))} free")
+        warm = int(pool.get("warm", 0) or 0)
+        max_open = pool.get("max_open")
+        parts.append(f"🌐 {warm}/{max_open} browsers" if max_open
+                     else f"🌐 {warm} browsers")
+        res_txt = " · ".join(parts)
+
     lines = [
         "🤖 EITAA MANAGER",
         DIVIDER,
         *_rows([
             ("Eitaa", _ping_mark(ping_ms)),
+            ("Server", res_txt),
             ("Accounts", acc_txt or "none yet"),
             ("Contacts", f"{contacts:,} sendable" if contacts else "none saved yet"),
             ("Active", active or "—"),
@@ -839,12 +1022,17 @@ def error_card(where: str, account: str | None = None, target: str | None = None
                code: str | None = None, detail: str | None = None,
                trace_id: str | None = None, engine: str | None = None,
                phase: str | None = None, sent: int | None = None,
-               total: int | None = None, attempt: str | None = None) -> str:
+               total: int | None = None, attempt: str | None = None,
+               extra: str | None = None) -> str:
     """An error, plus the first thing worth doing about it.
 
     `Fix` is derived from the code so the card is actionable on its own instead of
     being a code you then have to come and ask about. `Trace`/`Where`/`Phase`
     together say exactly which part of which job produced it.
+
+    `extra` is for a caller that knows something the code alone cannot say --
+    typically that recovery is automatic, so the owner does not "fix" it by
+    deleting the very data that would have been recovered.
     """
     return card(
         "⚠️ ERROR",
@@ -861,6 +1049,7 @@ def error_card(where: str, account: str | None = None, target: str | None = None
             ("Code   ", code),
             ("Detail ", sanitize(detail, 400) if detail else None),
             ("Fix    ", code_hint(code)),
+            ("Note   ", extra),
             ("Time   ", now_hms()),
         ],
         footer=debug_line(trace=trace_id, where=where, phase=phase, code=code,

@@ -11,7 +11,7 @@ project code changed). Deliver: the bot's REAL bridge_file_send() per recipient
 Standalone DIAGNOSTIC — imports project modules read-only. Recipients are the
 owner's own saved contacts + own Saved Messages, with a clear test caption.
 
-    cd ~/Mkwlsoso && DISPLAY=:99 .venv/bin/python deploy/apk_final_test.py --account 989132531349 --contacts 10
+    cd ~/Eimakei && DISPLAY=:99 .venv/bin/python deploy/apk_final_test.py --account 989132531349 --contacts 10
 """
 from __future__ import annotations
 

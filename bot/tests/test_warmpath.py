@@ -293,15 +293,25 @@ def test_on_dirty_view_unrecoverable() -> None:
 
 def test_warmup_for_browserfree_engine() -> None:
     print("\n7) engine ON + browser-free send engine -> worker dump refilled")
+    from config import config as _cfg
     store.set_setting("warmpath", True)
-    for engine, expect in (("bridge", 0), ("hybrid", 1), ("direct", 1)):
-        set_engine(engine)
-        page = FakePage(EITAA + "/", "chat_list")
-        drv = FakeDriver(page)
-        run(warmpath.open_page(drv))
-        check(f"engine={engine}: warm-up calls = {expect}", drv.warmups == expect,
-              f"got {drv.warmups}")
-        check(f"engine={engine}: still no navigation", page.navigations == 0)
+    # This case is about the WARM-UP behaviour of the browser-free engines, not
+    # about whether they are allowed. effective_engine now forces bridge unless
+    # MKWL_ENABLE_DIRECT is on, so the flag has to be enabled for the hybrid and
+    # direct rows to reach the code under test at all.
+    saved = _cfg.ENABLE_DIRECT
+    try:
+        _cfg.ENABLE_DIRECT = True
+        for engine, expect in (("bridge", 0), ("hybrid", 1), ("direct", 1)):
+            set_engine(engine)
+            page = FakePage(EITAA + "/", "chat_list")
+            drv = FakeDriver(page)
+            run(warmpath.open_page(drv))
+            check(f"engine={engine}: warm-up calls = {expect}",
+                  drv.warmups == expect, f"got {drv.warmups}")
+            check(f"engine={engine}: still no navigation", page.navigations == 0)
+    finally:
+        _cfg.ENABLE_DIRECT = saved
     set_engine("bridge")
 
 

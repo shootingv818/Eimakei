@@ -127,27 +127,56 @@ class FakePeers:
 
 def test_engine_selection():
     print("engine selection")
+    from config import config
     check("unknown value falls back to bridge",
           R.effective_engine({"engine": "nonsense"}) == "bridge")
     check("bridge stays bridge", R.effective_engine({"engine": "bridge"}) == "bridge")
-    check("hybrid is always allowed",
-          R.effective_engine({"engine": "hybrid"}) == "hybrid")
-    # 'direct' has no safety net, so it needs the explicit opt-in flag.
-    from config import config
-    expected = "direct" if config.ENABLE_DIRECT else "hybrid"
-    check(f"direct without the flag becomes {expected}",
-          R.effective_engine({"engine": "direct"}) == expected)
+
+    # MKWL_ENABLE_DIRECT gates BOTH browser-free engines. It used to gate only
+    # "direct" and downgrade it to "hybrid", which meant there was no setting
+    # that produced "browser only" -- a stored "hybrid" ran browser-free no
+    # matter what. Bridge is the only stable path, so the flag off means bridge.
+    saved = config.ENABLE_DIRECT
+    try:
+        config.ENABLE_DIRECT = False
+        for stored in ("hybrid", "direct"):
+            check(f"flag off: {stored} -> bridge",
+                  R.effective_engine({"engine": stored}) == "bridge")
+        config.ENABLE_DIRECT = True
+        check("flag on: hybrid is allowed",
+              R.effective_engine({"engine": "hybrid"}) == "hybrid")
+        check("flag on: direct is allowed",
+              R.effective_engine({"engine": "direct"}) == "direct")
+    finally:
+        config.ENABLE_DIRECT = saved
 
 
 def test_store_engine_cycle():
     print("settings: engine cycling")
+    from config import config
     st = Store()
-    st.set_engine("bridge")
-    seen = [st.engine]
-    for _ in range(3):
-        seen.append(st.cycle_engine())
-    check("cycles through the offered engines", "hybrid" in seen, seen)
-    check("comes back to bridge", seen[-1] in ("bridge", "hybrid", "direct"), seen)
+    saved = config.ENABLE_DIRECT
+    try:
+        # Cycling is a UI affordance, so it is only meaningful with the flag on.
+        config.ENABLE_DIRECT = True
+        st.set_engine("bridge")
+        seen = [st.engine]
+        for _ in range(3):
+            seen.append(st.cycle_engine())
+        check("cycles through the offered engines", "hybrid" in seen, seen)
+        check("comes back to bridge",
+              seen[-1] in ("bridge", "hybrid", "direct"), seen)
+
+        # With the flag OFF the stored value is preserved but never USED, so
+        # turning the flag on later restores the owner's choice.
+        st.set_engine("hybrid")
+        config.ENABLE_DIRECT = False
+        check("flag off reports bridge", st.engine == "bridge", st.engine)
+        config.ENABLE_DIRECT = True
+        check("the stored choice was not overwritten", st.engine == "hybrid",
+              st.engine)
+    finally:
+        config.ENABLE_DIRECT = saved
     st.set_engine("garbage")
     check("garbage is refused", st.engine == "bridge", st.engine)
 

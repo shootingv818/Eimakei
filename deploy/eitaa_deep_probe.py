@@ -18,7 +18,7 @@ Read-only: sends only tiny throwaway parts (8-64 bytes) that are never
 finalised with sendMedia, so nothing is delivered anywhere. Writes only a log.
 
 Run on the SERVER:
-    cd ~/Mkwlsoso && .venv/bin/python deploy/eitaa_deep_probe.py --account 989132531349
+    cd ~/Eimakei && .venv/bin/python deploy/eitaa_deep_probe.py --account 989132531349
 """
 from __future__ import annotations
 

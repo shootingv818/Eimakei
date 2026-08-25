@@ -12,7 +12,7 @@ by sweeping ONE variable at a time on the account's real host:
 Read-only DIAGNOSTIC: sends throwaway parts (never finalised with sendMedia, so
 nothing is delivered). New standalone file; changes NO project code.
 
-    cd ~/Mkwlsoso && .venv/bin/python deploy/upload_sweep.py --account 989132531349
+    cd ~/Eimakei && .venv/bin/python deploy/upload_sweep.py --account 989132531349
 """
 from __future__ import annotations
 

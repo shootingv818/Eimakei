@@ -418,12 +418,17 @@ class Store:
 
     @property
     def engine(self) -> str:
-        """The engine every job uses."""
+        """The engine every job uses.
+
+        Mirrors runner.effective_engine: with MKWL_ENABLE_DIRECT off, bridge is
+        the only engine, because it is the only stable one. The value written to
+        disk is NOT changed, so flipping the flag on restores the stored choice.
+        """
         eng = str(self._data["settings"].get("engine", config.ENGINE))
         if eng not in self.ENGINES:
             return "bridge"
-        if eng == "direct" and not config.ENABLE_DIRECT:
-            return "hybrid"
+        if eng != "bridge" and not config.ENABLE_DIRECT:
+            return "bridge"
         return eng
 
     def set_engine(self, engine: str) -> None:

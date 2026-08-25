@@ -1,10 +1,35 @@
-# Mkwlsoso — Roadmap
+# Eimakei — Roadmap
 
-**Canonical, forward-looking roadmap.** Updated 2026-08-13 against branch
-`update-test` @ `caf8ce8` (133 tracked files, first commit 2026-07-20).
+**Canonical, forward-looking roadmap.** Inherited from `Mkwlsoso`
+(`update-test` @ `caf8ce8`) and updated for this repository.
 
 This file answers one question: *what is done, what is half-done, and what is
 next.* It is the single place to update when priorities change.
+
+## Standing decision: bridge only
+
+**The `bridge` engine is the only supported path.** The two browser-free engines
+are not stable enough to send from, so `MKWL_ENABLE_DIRECT=0` (the default) now
+forces `bridge` for every job — it used to gate only `direct` and let a stored
+`hybrid` through, which meant no setting could express "browser only". They stay
+in the source, tested, behind that flag.
+
+The consequence drives the priorities below: one working account is one Chromium
+at ~1 GB, so RAM, disk and the warm-browser ceiling are the real limits, not
+protocol work.
+
+## Done in this repository
+
+| Change | Was |
+|---|---|
+| `/start` decorator moved to the real handler | the panel never opened, silently |
+| `_pending_*` login profiles | every abandoned login became a phantom account |
+| One `MKWL_LOGIN_TTL` | four numbers answered the same question |
+| `.env` trap reporting (`DOTENV_WARNINGS`) | a duplicate or blank key ate your value |
+| Failures carry a reason | a crashed contact read was queued as "0 contacts" |
+| `bot/resources.py` + resource card + cache guard | RAM/disk/steal invisible, caches unbounded |
+| `bot/tests/test_resources.py` (126 checks, mutation-checked) | none of the above was covered |
+| `deploy/` retargeted at this repo, service renamed `eimakei-bot` | the installer cloned the old project |
 
 The other documents are **records, not roadmaps** — they explain *how* something
 works or *why* a decision was made, and should not be consulted for "what's left":
@@ -47,9 +72,11 @@ first two are wired and off by default, the third is not wired at all.
 | Subsystem | Where | Status |
 |---|---|---|
 | Telegram panel, jobs, live cards | `bot/app.py`, `bot/runner.py`, `bot/cards.py` | ✅ |
-| `bridge` engine (drives the web app) | `eitaa/driver.py` | ✅ default, the proven path |
-| `hybrid` engine (HTTPS + page fallback) | `bot/transports.py` | ✅ |
-| `direct` engine (pure browser-free) | `direct/` | ✅ text + file · gated behind `MKWL_ENABLE_DIRECT=1` |
+| `bridge` engine (drives the web app) | `eitaa/driver.py` | ✅ **the only supported engine** |
+| `hybrid` engine (HTTPS + page fallback) | `bot/transports.py` | 🧪 not stable · gated behind `MKWL_ENABLE_DIRECT=1` |
+| `direct` engine (pure browser-free) | `direct/` | 🧪 not stable · text + file proven, no safety net · same gate |
+| Resource accounting + cache guard | `bot/resources.py` | ✅ |
+| Temporary login profiles | `bot/pending_profile.py` | ✅ |
 | Contact cache + peer/`access_hash` reuse | `bot/contacts_store.py`, `direct/peers.py` | ✅ |
 | Resume ledger / refused-recipient memory | `bot/progress_store.py`, `bot/blocked_store.py` | ✅ |
 | Warm browser standby pool | `capture/pool.py` | ✅ (ceiling 1 by default) |
@@ -203,13 +230,18 @@ Nothing here needs new code; it needs a live pass and a decision.
    import is lazy/try-guarded, so the features silently stay off instead of crashing —
    which is safe but makes "why is the portal not up?" hard to answer. Declare them as
    optional extras.
-7. **Config drift:** `MKWL_PORTAL_TTL` is `600` in `.env.example:234` but `350` in
-   `config.py:194` (commit `caf8ce8` shortened it). Same value should appear in both.
-8. **`bot/README.md` is stale** — it still says "the panel is bridge-only, there is no
-   Engine button", but the engine switch is back in Settings and cycles
-   `bridge → hybrid → direct`. It also documents none of Portal / Log group / Boost /
-   Photos / Session check / Pool ceiling, and its `## Files` list omits `transports.py`,
-   `logbus.py`, `direct_ctx.py`, `blocked_store.py`, `progress_store.py`.
+7. ~~**Config drift:** `MKWL_PORTAL_TTL` is `600` in `.env.example` but `350` in
+   `config.py`.~~ **DONE** — worse than drift: there were FOUR numbers for one
+   question (300 hardcoded in `runner.py`, 350, 600, and a `getattr` fallback of 600 in
+   `portal/attempts.py`). Now one source, `config.LOGIN_TTL_SECONDS`
+   (`MKWL_LOGIN_TTL`, default 320), read by the panel login, the portal, and that
+   fallback. `MKWL_PORTAL_TTL` remains as an explicit override.
+8. ~~**`bot/README.md` is stale**~~ **DONE** — rewritten: the home card matches
+   reality (including the Server row), the engine section states the bridge-only
+   stance and what the gate now does, the Resources/Resource Guard section is
+   documented, and `## Files` lists every module including `resources.py`,
+   `pending_profile.py`, `transports.py`, `logbus.py`, `direct_ctx.py`,
+   `blocked_store.py` and `progress_store.py`.
 9. **Some knobs bypass `config.py`** and are read straight from `os.environ` in their
    module (`MKWL_SESSION_POOL`, `MKWL_POOL_IDLE_TTL/MAX_USES/MAX_AGE`,
    `MKWL_CONTEXT_MAX_AGE_H`, `MKWL_LIGHT_ASSETS`, `MKWL_UI_*_TIMEOUT`,

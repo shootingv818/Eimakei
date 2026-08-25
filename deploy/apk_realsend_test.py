@@ -16,7 +16,7 @@ Standalone DIAGNOSTIC: embeds nothing, imports project modules read-only, does
 NOT change any project code. Recipients are the owner's own account + one of the
 owner's own saved contacts, with an explanatory caption.
 
-    cd ~/Mkwlsoso && DISPLAY=:99 .venv/bin/python deploy/apk_realsend_test.py --account 989132531349
+    cd ~/Eimakei && DISPLAY=:99 .venv/bin/python deploy/apk_realsend_test.py --account 989132531349
 """
 from __future__ import annotations
 

@@ -28,6 +28,7 @@ from bot import blocked_store          # noqa: F401 - used in the send loop
 from bot import cards
 from bot import contacts_store
 from bot import direct_ctx
+from bot import pending_profile
 from bot import progress_store
 from bot import transports
 
@@ -160,15 +161,24 @@ def effective_engine(settings: dict) -> str:
     """The engine a job may actually use.
 
     Single place every job asks, so an unknown or stale value can never route
-    work somewhere unexpected. "direct" (pure browser-free, no safety net) still
-    needs MKWL_ENABLE_DIRECT=1 because it has no fallback if its session context
-    goes stale; "hybrid" is always allowed since it falls back to the bridge.
+    work somewhere unexpected.
+
+    MKWL_ENABLE_DIRECT gates BOTH browser-free engines, not just "direct". It
+    used to gate only "direct" and downgrade it to "hybrid", with the comment
+    that hybrid "is always allowed since it falls back to the bridge". That made
+    the flag unable to express the thing it is actually used for: with the flag
+    OFF and a stored engine of "hybrid" -- or ENGINE=hybrid in the environment --
+    every job still ran browser-free. There was no setting that meant
+    "bridge only", even though bridge is the only path that is stable.
+
+    Now the flag off means exactly one thing: the browser. The stored choice is
+    left untouched (see store.engine), so turning the flag on restores it.
     """
     engine = str((settings or {}).get("engine", config.ENGINE))
     if engine not in ENGINES:
         return "bridge"
-    if engine == "direct" and not config.ENABLE_DIRECT:
-        return "hybrid"
+    if engine != "bridge" and not config.ENABLE_DIRECT:
+        return "bridge"
     return engine
 
 
@@ -378,9 +388,14 @@ class AggregateProgress:
         self.engine = engine
         self.start = time.time()
         self.order = [acc for acc, _ in accounts]
+        # "reason" carries WHY an account ended in a non-green state. It exists
+        # because an account whose contact read failed used to be reported with
+        # a bare "0 contacts": the exception was swallowed and the count was
+        # simply read back as zero, so a broken account and an account that
+        # genuinely knows nobody looked identical.
         self.rows: dict[str, dict] = {
             acc: {"phone": phone, "sent": 0, "failed": 0, "total": 0,
-                  "state": "pending"}
+                  "state": "pending", "reason": None}
             for acc, phone in accounts
         }
         self.current: str | None = None
@@ -470,6 +485,25 @@ class JobManager:
 
     def is_busy(self, account: str) -> bool:
         return account in self._busy
+
+    def reserve(self, account: str) -> bool:
+        """Claim an account for maintenance (cache sweep, profile deletion).
+
+        Uses the same `_busy` set the jobs use, so a reservation genuinely blocks
+        a job from starting rather than merely hoping none does. Without it,
+        checking `is_busy` and then spending a minute deleting files is a race the
+        maintenance side loses: the check passes, a send starts, and the files go
+        out from under a live browser.
+
+        Returns False if the account was already taken.
+        """
+        if account in self._busy:
+            return False
+        self._busy.add(account)
+        return True
+
+    def release(self, account: str) -> None:
+        self._busy.discard(account)
 
     def active_jobs(self) -> list[Job]:
         return [j for j in self._jobs.values() if j.task and not j.task.done()]
@@ -652,6 +686,8 @@ class JobManager:
 
         async def prepare(acc: str, phone: str) -> None:
             known = contacts_store.count(acc)
+            prep_error: str | None = None
+            prep_stopped = False
             if not known:
                 async with prep_gate:
                     if multi.stop:
@@ -663,12 +699,47 @@ class JobManager:
                         await save_job.task
                     except asyncio.CancelledError:
                         multi.ask_stop()
-                    except Exception:  # noqa: BLE001 - a failure here means 0
-                        pass
+                        prep_stopped = True
+                        prep_error = "stopped while reading contacts"
+                    except Exception as exc:  # noqa: BLE001
+                        # This used to be `pass`, with the comment "a failure
+                        # here means 0". It did mean 0 -- and that is the bug:
+                        # `known` was then read back as zero and the account was
+                        # queued as if it simply had no contacts. A browser that
+                        # never opened, an expired session and an empty address
+                        # book all produced the same silent "0", with the real
+                        # exception discarded.
+                        prep_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                        print(f"[multi] contacts read failed for {acc}: "
+                              f"{prep_error}", flush=True)
+                        await report(cards.error_card(
+                            "multi_prepare", acc, code=type(exc).__name__,
+                            detail=str(exc), phase="read_contacts",
+                            trace_id=multi.job_id))
                     finally:
                         self._untrack_child(multi.job_id, save_job)
                     known = contacts_store.count(acc)
-            await agg.update(acc, total=known, state="pending", force=True)
+            if known:
+                # The read may have failed on a retry yet still left a usable
+                # cached list; if there are contacts, the account can send.
+                await agg.update(acc, total=known, state="pending", force=True)
+            elif prep_stopped:
+                # A Force Stop is not a failure. There is a distinct state with
+                # its own mark and word, and reporting "1 failed" for something
+                # the owner asked for is exactly the kind of dishonest summary
+                # this change set is trying to remove.
+                await agg.update(acc, total=0, state="stopped",
+                                 reason=prep_error, force=True)
+            elif prep_error:
+                # Zero contacts AND a real error -> failed, with the reason, not
+                # a cheerful queue entry that will silently deliver nothing.
+                await agg.update(acc, total=0, state="failed",
+                                 reason=prep_error, force=True)
+            else:
+                # Genuinely nobody to send to. Distinct from the case above.
+                await agg.update(acc, total=0, state="no_targets",
+                                 reason="no contacts saved for this account",
+                                 force=True)
 
         # Counting is one cheap getContacts per account, so it runs at the same
         # width as the send. Accounts that already have a cached count cost
@@ -691,6 +762,20 @@ class JobManager:
 
         async def one_account(order: int, acc: str, phone: str) -> None:
             nonlocal done_count
+            # PHASE 1 may already have settled this account: its contact read
+            # failed, or it genuinely has nobody. Opening a browser for it would
+            # cost minutes to deliver zero messages, and - worse - the
+            # `state="running"` below would overwrite the recorded reason, which
+            # is how the failure used to disappear.
+            prep_row = agg.rows.get(acc, {})
+            if prep_row.get("state") in ("failed", "no_targets", "stopped"):
+                done_count += 1
+                await report(cards.multi_account_done(
+                    phone, done_count, len(accounts),
+                    str(prep_row.get("state")), 0, 0,
+                    int(prep_row.get("total", 0) or 0), next_phone=None,
+                    reason=prep_row.get("reason")))
+                return
             async with gate:
                 if multi.stop:
                     return
@@ -1503,6 +1588,20 @@ class JobManager:
         self._logins[account] = state
         api_id, api_hash = resolve_api_creds()
         intl = normalize_phone_intl(phone)
+
+        # The browser profile is created by Chromium the moment it LAUNCHES, so
+        # it cannot be made conditional on the login succeeding. Instead the
+        # login runs in a `_pending_*` directory, which list_accounts() hides,
+        # and the finally block below either promotes it to `account` or deletes
+        # it. Before this, every abandoned login left a directory that the panel
+        # then listed as a real account. See bot/pending_profile.py.
+        # A re-login of an EXISTING account keeps using the existing directory:
+        # its session is what we are refreshing, and a pending copy would just be
+        # thrown away.
+        relogin = config.profile_dir(account).is_dir()
+        work_account = account if relogin else pending_profile.new_name(account)
+        login_ok = False
+
         stages = StageTracker(live, re.sub(r"\D", "", intl), [
             ("browser", "open browser"),
             ("app", "load Eitaa web"),
@@ -1515,7 +1614,8 @@ class JobManager:
             if stages is not None:
                 await stages.begin("browser", "Chromium takes 2-3 minutes on this "
                                               "server. This card keeps ticking.")
-            async with session_pool.lease(account, headed=config.HEADED_JOBS) as session:
+            async with session_pool.lease(work_account,
+                                          headed=config.HEADED_JOBS) as session:
                 driver = EitaaDriver(session)
                 # NOTE: driver.open() navigates to Eitaa itself. This used to
                 # call session.goto() first as well, so the whole web app was
@@ -1525,6 +1625,8 @@ class JobManager:
                 await driver.open()
 
                 if await driver.is_logged_in():
+                    # A real session in this profile -> keep the directory.
+                    login_ok = True
                     if stages is not None:
                         await stages.done("Already logged in.")
                     await report(cards.card(
@@ -1568,7 +1670,11 @@ class JobManager:
                            "Never share your code anywhere else."))
 
                 try:
-                    code = await asyncio.wait_for(state.code_future, timeout=300)
+                    # One number for every login path: config.LOGIN_TTL_SECONDS
+                    # (MKWL_LOGIN_TTL). This wait sits INSIDE the session_pool
+                    # lease, so timing out here also frees the Chromium slot.
+                    code = await asyncio.wait_for(
+                        state.code_future, timeout=config.LOGIN_TTL_SECONDS)
                 except asyncio.TimeoutError:
                     await report(cards.card(
                         "⌛ LOGIN TIMEOUT",
@@ -1589,6 +1695,13 @@ class JobManager:
                         "login_signin", account, code="signIn", detail=str(si.get("code"))))
                     return
 
+                # Eitaa ACCEPTED the code, so this profile now holds a session.
+                # Keep it from here on, even if the checks below are inconclusive:
+                # the "LOGIN NOT CONFIRMED" path deliberately tells the owner to
+                # open the account and tap Update Contacts, which is only possible
+                # if the profile still exists.
+                login_ok = True
+
                 # finalize (setUserAuth) already ran in-page. Confirming this used
                 # to be one check after 1.5s, then a reload and ONE check after
                 # 6s -- and on this host that reported "LOGIN INCOMPLETE" for a
@@ -1601,6 +1714,10 @@ class JobManager:
                 logged = await self._wait_logged_in(driver, session, stages)
 
                 if logged:
+                    # From here the profile holds a real session, so it must be
+                    # kept whatever else fails below (a contacts read that throws
+                    # is not a reason to throw the login away).
+                    login_ok = True
                     # Save the contacts list RIGHT NOW, while the browser is
                     # already open and logged in, so the owner never has to
                     # trigger it by hand and the first send starts delivering
@@ -1691,7 +1808,68 @@ class JobManager:
             if stages is not None:
                 stages.stop()
             self._logins.pop(account, None)
+            # Settle the pending profile. This runs for EVERY exit -- success,
+            # early return, exception, and the CancelledError a Force Stop
+            # raises -- which is the whole point: the old code had no path that
+            # cleaned up an abandoned login.
+            if not relogin:
+                await self._settle_pending_profile(work_account, account,
+                                                   login_ok, report)
+            # Release the account only AFTER settling. Releasing first left a
+            # window: settling closes a Chromium, so it takes seconds, and a
+            # second Add Account for the same phone was accepted during it. That
+            # second login saw no real profile yet, built its own pending
+            # directory, and on success hit promote()'s "target already exists"
+            # branch -- which is written for a re-login and would have discarded
+            # the NEWER session in favour of the one just promoted.
             self._busy.discard(account)
+
+    async def _settle_pending_profile(self, work_account: str, account: str,
+                                      login_ok: bool, report: Report) -> None:
+        """Promote a successful login's profile, or delete an abandoned one.
+
+        MUST run after the lease has been released. `session_pool.lease()` keeps
+        the session WARM on a normal exit, so the directory is still open by a
+        live Chromium; renaming it there would leave the pool holding a path that
+        no longer exists and the next job would launch a SECOND browser on the
+        same profile. Closing the pool entry first makes both outcomes safe.
+        """
+        try:
+            await session_pool.close_all(work_account)
+        except Exception as exc:  # noqa: BLE001 - never mask the outcome below
+            print(f"[pending] could not close pool session for {work_account}: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+
+        if login_ok:
+            ok, why = pending_profile.promote(work_account, account)
+            if ok:
+                print(f"[pending] promoted {work_account} -> {account}"
+                      + (f" ({why})" if why else ""), flush=True)
+                return
+            # A login that worked but whose profile could not be put in place is
+            # NOT a success: the account would be missing from the panel with no
+            # explanation. Say so, with the real reason -- and say that the
+            # session is still on disk, because the boot sweep now promotes a
+            # pending profile that holds one instead of deleting it, so a restart
+            # repairs this rather than costing another SMS code.
+            await report(cards.error_card(
+                "login_promote", account, code="promote_failed", detail=why,
+                phase="after_login",
+                extra="The session is still on disk; restarting the bot will "
+                      "promote it. Do not delete profiles/ by hand."))
+            return
+
+        ok, why = pending_profile.discard(work_account)
+        if ok:
+            print(f"[pending] discarded abandoned login profile {work_account}",
+                  flush=True)
+            return
+        # Leaving a pending directory behind is not fatal (the boot sweep will
+        # get it, and list_accounts hides it), but it must not be silent.
+        print(f"[pending] could not discard {work_account}: {why}", flush=True)
+        await report(cards.error_card(
+            "login_cleanup", account, code="discard_failed", detail=why,
+            phase="after_login"))
 
     # ---- send job ----
     async def _send_job(self, job: Job, content: dict, settings: dict,

@@ -7,8 +7,8 @@ job runs through the proven browser (tweb) path.
 ```
 🤖 EITAA MANAGER
 -------------------------------
-• Bot      : 🟢 online
 • Eitaa    : 🟢 84 ms
+• Server   : 🟢 RAM 48% · 🟢 disk 12.4GB free · 🌐 1/2 browsers
 • Accounts : 8
 • Contacts : 2,140
 • Active   : 989304683887
@@ -115,33 +115,63 @@ limits abort instead of falling back. Imported contacts are named after the
 account's own phone number.
 
 ## ⚙ Settings
-Send delay · Contact delay · Log every N. Longer delays are safer against
-Eitaa's rate limits.
+Categories, so each screen stays short: 🚀 **Sending** (send delay, concurrency,
+stop-on-limit) · 🔧 **Engine** · 👥 **Contacts & Boost** · 🧹 **Resource Guard** ·
+🏠 **Browser Standby** (the warm-browser ceiling) · 🌐 **Portal**.
 
-## The engine switch (hidden)
-The panel is bridge-only, so there is no Engine button. `direct/` is still fully
-present in the source and its CLI commands still work — the browser-free **file**
-send is proven live (a 9.5 MB zip in 19 parts, uploaded once). Only browser-free
-**contact import** turned out to be unsupported by Eitaa (see PROJECT_STATUS.md).
+## The engine switch (locked off)
+**Bridge is the only supported engine.** With `MKWL_ENABLE_DIRECT=0` (the
+default) there is no Engine button and every job runs through the browser.
 
-To bring the switch back into Settings:
-```
-MKWL_ENABLE_DIRECT=1     # in .env
-```
-`store.engine` then honours the stored choice again; the stored value is never
-overwritten while the flag is off.
+The two browser-free engines are still in the source and their CLI commands still
+work — browser-free **file** send is proven live (a 9.5 MB zip in 19 parts,
+uploaded once) and browser-free **contact import** is a settled dead end (Eitaa
+does not serve it off the browser path). But neither is stable enough to send
+from, and they have **no per-recipient safety net**: when a recipient fails there
+is no page to fall back to. That is what the flag gates.
+
+Setting `MKWL_ENABLE_DIRECT=1` brings the switch back and cycles
+`bridge → hybrid → direct`. The stored choice is never overwritten while the flag
+is off, so turning it on later restores it. `effective_engine()` also downgrades
+an unknown value to `bridge`, so the failure mode is the safe one.
+
+## 📊 Resources and 🧹 Resource Guard
+One account means one Chromium (~1 GB), so the panel accounts for the server
+itself: RAM, CPU steal, disk, warm browsers, how many more can start and which
+limit binds first, plus per-profile disk and reclaimable cache.
+
+The guard has two tiers because their consequences differ:
+
+- **🧹 Clear Caches** — `Cache/`, `Code Cache/`, `GPUCache/`, `CacheStorage/` …
+  The Eitaa session lives in **IndexedDB**, which is on a protected list, so this
+  frees space and logs **nobody** out. An account whose browser is open is
+  skipped, never swept — deleting cache under a running Chromium risks
+  corrupting the profile.
+- **🗂 Dead Profiles** — whole profiles with no session on disk (abandoned
+  logins, logged-out shells). Lists them with sizes and asks first.
+
+Implementation: `bot/resources.py`. Detection is an on-disk heuristic; 🩺 Session
+Check is the one that actually asks Eitaa.
 
 ## Files
 - `app.py` — panel UI, callbacks, conversation flow, `LiveCard`, paging, account
-  naming/deletion, server ping.
+  naming/deletion, server ping, the resource card and the cache sweep.
 - `runner.py` — `JobManager`: send, contact build, save-contacts, multi-account
-  `run_send_multi` + `AggregateProgress`, peer harvesting, bridge login,
-  restriction detection.
-- `cards.py` — all cards, plus the `bar()` / `eta()` helpers.
+  `run_send_multi` + `AggregateProgress`, peer harvesting, bridge login (with
+  pending-profile settling), restriction detection.
+- `cards.py` — all cards, plus `bar()` / `eta()` / `limit_kind()`.
 - `store.py` — settings, content, active account, multi-select, per-account meta.
 - `contacts_store.py` — the per-account contacts cache.
+- `resources.py` — RAM/disk/CPU accounting and the cache sweep.
+- `pending_profile.py` — temporary `_pending_*` login profiles: promote on
+  success, delete otherwise, sweep leftovers at boot.
+- `progress_store.py` — the per-content resume ledger.
+- `blocked_store.py` — remembered `PEER_FLOOD` refusals.
+- `transports.py` — one interface over the three engines.
+- `direct_ctx.py` — refreshes the browser-free session context.
+- `logbus.py` — optional mirror of cards to a Telegram group.
+- `tests/` — 16 offline suites.
 
 ## Revert
 Everything browser-free lives in `direct/` and is imported lazily, so deleting
-that folder leaves the bot working. To drop this whole update, switch back to the
-`feat/eitaa-web-capture` branch.
+that folder leaves the bot working.

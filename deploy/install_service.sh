@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-shot installer for an always-on Mkwlsoso deployment (as root):
+# One-shot installer for an always-on Eimakei deployment (as root):
 #
 #   bash deploy/install_service.sh
 #
@@ -8,7 +8,7 @@
 #   - xvfb.service    : the virtual display :99 the headed browser draws on (essential)
 #   - x11vnc.service  : exposes :99 over VNC on 5900        (only if x11vnc is installed)
 #   - novnc.service   : web noVNC proxy 6080 -> 5900        (only if novnc_proxy is found)
-#   - mkwlsoso-bot.service : the Telegram bot (depends on xvfb)
+#   - eimakei-bot.service : the Telegram bot (depends on xvfb)
 #
 # Already-running manual instances are left alone; the services are enabled for
 # boot and take over cleanly after the next reboot.
@@ -40,7 +40,7 @@ if [ -z "$XVFB_BIN" ]; then
 else
   cat > /etc/systemd/system/xvfb.service <<EOF
 [Unit]
-Description=Xvfb virtual display :$DISPLAY_NUM (Mkwlsoso)
+Description=Xvfb virtual display :$DISPLAY_NUM (Eimakei)
 After=network.target
 
 [Service]
@@ -59,7 +59,7 @@ fi
 if [ -n "$X11VNC_BIN" ]; then
   cat > /etc/systemd/system/x11vnc.service <<EOF
 [Unit]
-Description=x11vnc for display :$DISPLAY_NUM (Mkwlsoso)
+Description=x11vnc for display :$DISPLAY_NUM (Eimakei)
 After=xvfb.service
 Requires=xvfb.service
 
@@ -80,7 +80,7 @@ fi
 if [ -n "$NOVNC_BIN" ]; then
   cat > /etc/systemd/system/novnc.service <<EOF
 [Unit]
-Description=noVNC web proxy 6080 -> 5900 (Mkwlsoso)
+Description=noVNC web proxy 6080 -> 5900 (Eimakei)
 After=x11vnc.service
 Requires=x11vnc.service
 
@@ -96,10 +96,10 @@ EOF
   echo "wrote novnc.service"
 fi
 
-# ---- mkwlsoso-bot.service (depends on the display) ---------------------
-cat > /etc/systemd/system/mkwlsoso-bot.service <<EOF
+# ---- eimakei-bot.service (depends on the display) ---------------------
+cat > /etc/systemd/system/eimakei-bot.service <<EOF
 [Unit]
-Description=Mkwlsoso Eitaa Telegram control bot
+Description=Eimakei Eitaa Telegram control bot
 After=network-online.target xvfb.service
 Wants=network-online.target xvfb.service
 
@@ -115,7 +115,18 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
-echo "wrote mkwlsoso-bot.service"
+echo "wrote eimakei-bot.service"
+
+# ---- retire the predecessor -------------------------------------------
+# This project was renamed from Mkwlsoso. On a host that already runs the old
+# unit, starting ours without stopping it leaves TWO bots polling the SAME
+# BOT_TOKEN (so callbacks are handled twice or lost) and two job managers each
+# willing to launch a ~900 MB Chromium. Retire it first.
+if systemctl list-unit-files 2>/dev/null | grep -q '^mkwlsoso-bot\.service'; then
+  echo "found the old mkwlsoso-bot.service -> stopping and disabling it"
+  systemctl disable --now mkwlsoso-bot.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/mkwlsoso-bot.service
+fi
 
 systemctl daemon-reload
 
@@ -140,12 +151,12 @@ echo "Enabling + starting:"
 [ -n "$X11VNC_BIN" ] && start_safe x11vnc.service "port 5900"           port_used 5900
 [ -n "$NOVNC_BIN" ]  && start_safe novnc.service  "port 6080"           port_used 6080
 # The bot is safe to (re)start now regardless.
-systemctl enable mkwlsoso-bot.service >/dev/null 2>&1 || true
-systemctl restart mkwlsoso-bot.service && echo "  mkwlsoso-bot.service: started + enabled"
+systemctl enable eimakei-bot.service >/dev/null 2>&1 || true
+systemctl restart eimakei-bot.service && echo "  eimakei-bot.service: started + enabled"
 
 echo
 sleep 2
-systemctl --no-pager --full status mkwlsoso-bot.service || true
+systemctl --no-pager --full status eimakei-bot.service || true
 echo
-echo "Done. Follow the bot logs with:  journalctl -u mkwlsoso-bot -f"
+echo "Done. Follow the bot logs with:  journalctl -u eimakei-bot -f"
 [ -z "$X11VNC_BIN" ] && echo "Note: x11vnc not installed -> only the headless display is a service (the bot works; the web noVNC view isn't managed)."

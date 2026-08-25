@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mkwlsoso - full one-shot install + run.
+# Eimakei - full one-shot install + run.
 # Clones (if needed), installs system + python deps, Chromium, Xvfb, writes .env,
 # runs the offline test suite, and starts the bot under systemd if credentials
 # are present. Safe to re-run.
@@ -10,11 +10,14 @@
 #   SKIP_CHROMIUM=1                  do not download Chromium (~450MB)
 set -uo pipefail
 
-OWNER=shootingv818; NAME=Mkwlsoso
-BRANCH="${BRANCH:-feat/apk-bridge-fix}"
+OWNER=shootingv818; NAME=Eimakei
+# main carries the current code. The old default pointed at a feature branch of
+# the PREVIOUS repository, so following the README installed code without any of
+# the fixes in this one.
+BRANCH="${BRANCH:-main}"
 PAT="${PAT:-}"
 DIR="${DIR:-$HOME/$NAME}"
-LOG="$HOME/mkwlsoso-setup.log"
+LOG="$HOME/eimakei-setup.log"
 if [ -n "$PAT" ]; then URL="https://$PAT@github.com/$OWNER/$NAME.git"
 else URL="${REPO_URL:-https://github.com/$OWNER/$NAME.git}"; fi
 
@@ -86,7 +89,7 @@ done
 if [ "$have_creds" = "1" ]; then
   echo "credentials present -> installing systemd service"
   $SUDO bash deploy/install_service.sh || die "service install failed"
-  echo "follow logs: journalctl -u mkwlsoso-bot -f"
+  echo "follow logs: journalctl -u eimakei-bot -f"
 else
   cat <<EOF
 

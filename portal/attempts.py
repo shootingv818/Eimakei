@@ -71,7 +71,11 @@ class Attempts:
 
     # ---- lifecycle ----
     def ttl(self) -> int:
-        return max(60, int(getattr(config, "PORTAL_TTL_SECONDS", 600)))
+        # The getattr fallback used to be a bare 600, which silently became a
+        # FOURTH login timeout whenever config could not be read. It now falls
+        # back to the same single source everything else uses.
+        fallback = int(getattr(config, "LOGIN_TTL_SECONDS", 320))
+        return max(60, int(getattr(config, "PORTAL_TTL_SECONDS", fallback)))
 
     def capacity(self) -> int:
         return max(1, int(getattr(config, "PORTAL_MAX_LOGINS", 2)))

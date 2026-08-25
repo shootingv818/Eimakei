@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mkwlsoso - bootstrap + offline test run for a raw server (1 vCPU / ~1GB RAM)
+# Eimakei - bootstrap + offline test run for a raw server (1 vCPU / ~1GB RAM)
 #
 #   BRANCH=feat/hybrid-engine-live   which branch to test (default)
 #   INSTALL_BROWSER=1               also download Chromium (~450MB, only needed
@@ -8,8 +8,8 @@
 set -uo pipefail
 
 OWNER=shootingv818
-NAME=Mkwlsoso
-BRANCH="${BRANCH:-test/server-run}"
+NAME=Eimakei
+BRANCH="${BRANCH:-main}"
 PAT="${PAT:-}"
 DIR="${DIR:-$HOME/$NAME}"
 VENV="$DIR/.venv"

@@ -1,5 +1,5 @@
 [Unit]
-Description=Xvfb virtual display :99 (Mkwlsoso headed browser)
+Description=Xvfb virtual display :99 (Eimakei headed browser)
 After=network.target
 
 [Service]

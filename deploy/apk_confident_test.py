@@ -14,7 +14,7 @@ Standalone DIAGNOSTIC: imports project modules read-only, changes NO project
 code. Recipients are the owner's own account + the owner's own saved contacts,
 with a clear "this is a test, ignore" caption.
 
-    cd ~/Mkwlsoso && DISPLAY=:99 .venv/bin/python deploy/apk_confident_test.py --account 989132531349 --contacts 3
+    cd ~/Eimakei && DISPLAY=:99 .venv/bin/python deploy/apk_confident_test.py --account 989132531349 --contacts 3
 """
 from __future__ import annotations
 

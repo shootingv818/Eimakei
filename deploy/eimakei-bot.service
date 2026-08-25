@@ -1,16 +1,16 @@
 [Unit]
-Description=Mkwlsoso Eitaa Telegram control bot
+Description=Eimakei Eitaa Telegram control bot
 After=network-online.target xvfb.service
 Wants=network-online.target xvfb.service
 
 [Service]
 Type=simple
 # WorkingDirectory/ExecStart are rewritten by deploy/install_service.sh to the
-# real install path. These defaults assume /root/Mkwlsoso with a .venv.
-WorkingDirectory=/root/Mkwlsoso
+# real install path. These defaults assume /root/Eimakei with a .venv.
+WorkingDirectory=/root/Eimakei
 Environment=DISPLAY=:99
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/root/Mkwlsoso/.venv/bin/python /root/Mkwlsoso/run_bot.py
+ExecStart=/root/Eimakei/.venv/bin/python /root/Eimakei/run_bot.py
 Restart=always
 RestartSec=5
 
