@@ -79,9 +79,15 @@ async def begin(phone: str, *, on_result=None) -> dict:
     # Already a known account? Discover from the profiles dir directly (the same
     # source bot.app.list_accounts uses) so this stays free of the telethon-heavy
     # app module and can be unit-tested.
+    # `_pending_*` directories are in-flight logins, not accounts, so they must
+    # not be reported as duplicates -- otherwise one abandoned attempt would lock
+    # the number out of ever being added again.
     try:
+        from bot import pending_profile
         d = config.PROFILES_DIR
-        if d.is_dir() and account in {p.name for p in d.iterdir() if p.is_dir()}:
+        if d.is_dir() and account in {p.name for p in d.iterdir()
+                                      if p.is_dir()
+                                      and not pending_profile.is_pending(p.name)}:
             return {"error": "این شماره قبلاً اضافه شده", "code": "duplicate"}
     except Exception:  # noqa: BLE001
         pass

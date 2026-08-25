@@ -28,6 +28,7 @@ from bot import blocked_store          # noqa: F401 - used in the send loop
 from bot import cards
 from bot import contacts_store
 from bot import direct_ctx
+from bot import pending_profile
 from bot import progress_store
 from bot import transports
 
@@ -1503,6 +1504,20 @@ class JobManager:
         self._logins[account] = state
         api_id, api_hash = resolve_api_creds()
         intl = normalize_phone_intl(phone)
+
+        # The browser profile is created by Chromium the moment it LAUNCHES, so
+        # it cannot be made conditional on the login succeeding. Instead the
+        # login runs in a `_pending_*` directory, which list_accounts() hides,
+        # and the finally block below either promotes it to `account` or deletes
+        # it. Before this, every abandoned login left a directory that the panel
+        # then listed as a real account. See bot/pending_profile.py.
+        # A re-login of an EXISTING account keeps using the existing directory:
+        # its session is what we are refreshing, and a pending copy would just be
+        # thrown away.
+        relogin = config.profile_dir(account).is_dir()
+        work_account = account if relogin else pending_profile.new_name(account)
+        login_ok = False
+
         stages = StageTracker(live, re.sub(r"\D", "", intl), [
             ("browser", "open browser"),
             ("app", "load Eitaa web"),
@@ -1515,7 +1530,8 @@ class JobManager:
             if stages is not None:
                 await stages.begin("browser", "Chromium takes 2-3 minutes on this "
                                               "server. This card keeps ticking.")
-            async with session_pool.lease(account, headed=config.HEADED_JOBS) as session:
+            async with session_pool.lease(work_account,
+                                          headed=config.HEADED_JOBS) as session:
                 driver = EitaaDriver(session)
                 # NOTE: driver.open() navigates to Eitaa itself. This used to
                 # call session.goto() first as well, so the whole web app was
@@ -1525,6 +1541,8 @@ class JobManager:
                 await driver.open()
 
                 if await driver.is_logged_in():
+                    # A real session in this profile -> keep the directory.
+                    login_ok = True
                     if stages is not None:
                         await stages.done("Already logged in.")
                     await report(cards.card(
@@ -1593,6 +1611,13 @@ class JobManager:
                         "login_signin", account, code="signIn", detail=str(si.get("code"))))
                     return
 
+                # Eitaa ACCEPTED the code, so this profile now holds a session.
+                # Keep it from here on, even if the checks below are inconclusive:
+                # the "LOGIN NOT CONFIRMED" path deliberately tells the owner to
+                # open the account and tap Update Contacts, which is only possible
+                # if the profile still exists.
+                login_ok = True
+
                 # finalize (setUserAuth) already ran in-page. Confirming this used
                 # to be one check after 1.5s, then a reload and ONE check after
                 # 6s -- and on this host that reported "LOGIN INCOMPLETE" for a
@@ -1605,6 +1630,10 @@ class JobManager:
                 logged = await self._wait_logged_in(driver, session, stages)
 
                 if logged:
+                    # From here the profile holds a real session, so it must be
+                    # kept whatever else fails below (a contacts read that throws
+                    # is not a reason to throw the login away).
+                    login_ok = True
                     # Save the contacts list RIGHT NOW, while the browser is
                     # already open and logged in, so the owner never has to
                     # trigger it by hand and the first send starts delivering
@@ -1696,6 +1725,55 @@ class JobManager:
                 stages.stop()
             self._logins.pop(account, None)
             self._busy.discard(account)
+            # Settle the pending profile. This runs for EVERY exit -- success,
+            # early return, exception, and the CancelledError a Force Stop
+            # raises -- which is the whole point: the old code had no path that
+            # cleaned up an abandoned login.
+            if not relogin:
+                await self._settle_pending_profile(work_account, account,
+                                                   login_ok, report)
+
+    async def _settle_pending_profile(self, work_account: str, account: str,
+                                      login_ok: bool, report: Report) -> None:
+        """Promote a successful login's profile, or delete an abandoned one.
+
+        MUST run after the lease has been released. `session_pool.lease()` keeps
+        the session WARM on a normal exit, so the directory is still open by a
+        live Chromium; renaming it there would leave the pool holding a path that
+        no longer exists and the next job would launch a SECOND browser on the
+        same profile. Closing the pool entry first makes both outcomes safe.
+        """
+        try:
+            await session_pool.close_all(work_account)
+        except Exception as exc:  # noqa: BLE001 - never mask the outcome below
+            print(f"[pending] could not close pool session for {work_account}: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+
+        if login_ok:
+            ok, why = pending_profile.promote(work_account, account)
+            if ok:
+                print(f"[pending] promoted {work_account} -> {account}"
+                      + (f" ({why})" if why else ""), flush=True)
+                return
+            # A login that worked but whose profile could not be put in place is
+            # NOT a success: the account would be missing from the panel with no
+            # explanation. Say so, with the real reason.
+            await report(cards.error_card(
+                "login_promote", account, code="promote_failed", detail=why,
+                phase="after_login"))
+            return
+
+        ok, why = pending_profile.discard(work_account)
+        if ok:
+            print(f"[pending] discarded abandoned login profile {work_account}",
+                  flush=True)
+            return
+        # Leaving a pending directory behind is not fatal (the boot sweep will
+        # get it, and list_accounts hides it), but it must not be silent.
+        print(f"[pending] could not discard {work_account}: {why}", flush=True)
+        await report(cards.error_card(
+            "login_cleanup", account, code="discard_failed", detail=why,
+            phase="after_login"))
 
     # ---- send job ----
     async def _send_job(self, job: Job, content: dict, settings: dict,

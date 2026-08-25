@@ -25,6 +25,7 @@ from bot import blocked_store
 from bot import cards
 from bot import contacts_store
 from bot import direct_ctx
+from bot import pending_profile
 from bot import progress_store
 from bot.store import store
 from bot.runner import manager, expand_range
@@ -45,11 +46,17 @@ def list_accounts() -> list[str]:
     owner was not on. Positions are assigned once (existing accounts keep their
     current alphabetical order) and persist, so anything added later goes to the
     end and shows up on the last page.
+
+    An in-flight login lives under a `_pending_*` name and is filtered out here,
+    so a login that is still waiting for its code -- or one that died and left
+    its directory behind -- never shows up as an account. See
+    bot/pending_profile.py.
     """
     d = config.PROFILES_DIR
     if not d.is_dir():
         return []
-    names = sorted(p.name for p in d.iterdir() if p.is_dir())
+    names = sorted(p.name for p in d.iterdir()
+                   if p.is_dir() and not pending_profile.is_pending(p.name))
     try:
         store.ensure_account_order(names)
         return sorted(names, key=lambda n: (store.account_seq(n), n))
@@ -1733,6 +1740,16 @@ def main() -> None:
             + ". Set them in .env (see .env.example)."
         )
     print("[bot] starting Telegram panel...", flush=True)
+    # Boot sweep: a login that died with the process (crash, kill, reboot) never
+    # reached its own cleanup, so its `_pending_*` directory is still on disk
+    # taking up space. list_accounts() already hides it; this reclaims it.
+    swept, sweep_failed = pending_profile.sweep()
+    if swept:
+        print(f"[bot] swept {len(swept)} abandoned login profile(s): "
+              f"{', '.join(swept)}", flush=True)
+    if sweep_failed:
+        print(f"[bot] {len(sweep_failed)} pending profile(s) could NOT be swept: "
+              f"{'; '.join(sweep_failed)}", flush=True)
     bot.start(bot_token=config.BOT_TOKEN)
     # Give logbus the running client so the central log group works (no-op until
     # the owner sets a group id in Settings -> Portal).
